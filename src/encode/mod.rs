@@ -876,14 +876,17 @@ fn normalize_fnc1_segments(
 #[cfg(feature = "kanji")]
 fn shift_jis_encoding(character: char) -> Option<([u8; 2], usize)> {
     let mut utf8 = [0; 4];
-    let text = character.encode_utf8(&mut utf8);
-    let (encoded, _, had_errors) = encoding_rs::SHIFT_JIS.encode(text);
+    let mut encoded = [0; 2];
+    // The streaming encoder writes into the stack buffer, while `Encoding::encode` allocates for every non-ASCII character.
+    let (result, _, length) = encoding_rs::SHIFT_JIS
+        .new_encoder()
+        .encode_from_utf8_without_replacement(character.encode_utf8(&mut utf8), &mut encoded, true);
 
-    if had_errors {
+    if result != encoding_rs::EncoderResult::InputEmpty {
         return None;
     }
 
-    match *encoded {
+    match encoded[..length] {
         // JIS8 reads 5C and 7E as the yen sign and the overline, so ASCII backslash and tilde have no JIS8 byte.
         [byte @ (0x5C | 0x7E)] => (!character.is_ascii()).then_some(([byte, 0], 1)),
         // JIS8 reserves 80, which WHATWG uses for U+0080.
