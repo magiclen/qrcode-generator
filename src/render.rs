@@ -9,10 +9,7 @@ use std::{
 #[cfg(feature = "std")]
 use atomic_write_file::AtomicWriteFile;
 #[cfg(feature = "image")]
-use image::{
-    ColorType, ImageBuffer, ImageEncoder, Luma,
-    codecs::png::{CompressionType, FilterType, PngEncoder},
-};
+use image::{ImageBuffer, ImageError, ImageFormat, Luma, error::EncodingError};
 #[cfg(feature = "tokio")]
 use tokio::io::{AsyncWrite as TokioAsyncWrite, AsyncWriteExt};
 
@@ -77,50 +74,43 @@ impl<'a> Renderer<'a> {
 
     /// Renders an 8-bit grayscale image in row-major order.
     pub fn to_luma8(self) -> Result<Vec<u8>, RenderError> {
+        self.draw_pixels(self.width, |row, start, end| row[start..end].fill(0))
+    }
+
+    // Draws the symbol onto light pixel rows of `row_length` bytes; `darken` darkens the pixels from `start` to `end` in one row.
+    #[inline]
+    fn draw_pixels<F: Fn(&mut [u8], usize, usize)>(
+        self,
+        row_length: usize,
+        darken: F,
+    ) -> Result<Vec<u8>, RenderError> {
         let layout = self.layout()?;
-        let length = self.width.checked_mul(self.height).ok_or(RenderError::ImageSizeTooLarge)?;
+        let length = row_length.checked_mul(self.height).ok_or(RenderError::ImageSizeTooLarge)?;
         let mut image = Vec::new();
 
         // The dimensions come from the caller, so a size that memory cannot hold is an error instead of an abort.
         image.try_reserve_exact(length).map_err(|_| RenderError::ImageSizeTooLarge)?;
         image.resize(length, 255);
 
-        let symbol_width = self.symbol.width();
-        let modules = self.symbol.modules();
-
-        for y in 0..self.symbol.height() {
+        for (y, modules) in self.symbol.modules().chunks_exact(self.symbol.width()).enumerate() {
             let first_row = layout.margin_y + y * layout.scale;
-            let row_start = first_row * self.width;
-
-            // The row is read directly from the module slice because x and y are always in range here.
-            let module_row = &modules[y * symbol_width..][..symbol_width];
+            let row_start = first_row * row_length;
+            let row = &mut image[row_start..row_start + row_length];
 
             // Each horizontal run of dark modules is drawn once into the first pixel row.
-            let mut x = 0;
-
-            while x < symbol_width {
-                if !module_row[x] {
-                    x += 1;
-                    continue;
-                }
-
-                let start = x;
-
-                while x < symbol_width && module_row[x] {
-                    x += 1;
-                }
-
-                let output_x = layout.margin_x + start * layout.scale;
-
-                image[row_start + output_x..row_start + output_x + (x - start) * layout.scale]
-                    .fill(0);
+            for (start, end) in dark_runs(modules) {
+                darken(
+                    row,
+                    layout.margin_x + start * layout.scale,
+                    layout.margin_x + end * layout.scale,
+                );
             }
 
             // The finished pixel row is copied to the remaining rows of this module row.
             for row in 1..layout.scale {
-                let destination = (first_row + row) * self.width;
+                let destination = (first_row + row) * row_length;
 
-                image.copy_within(row_start..row_start + self.width, destination);
+                image.copy_within(row_start..row_start + row_length, destination);
             }
         }
 
@@ -206,37 +196,14 @@ impl<'a> Renderer<'a> {
             self.width, self.height
         )?;
 
-        let symbol_width = self.symbol.width();
-        let modules = self.symbol.modules();
-
-        for y in 0..self.symbol.height() {
-            // The row is read directly from the module slice because x and y are always in range here.
-            let module_row = &modules[y * symbol_width..][..symbol_width];
-
+        for (y, modules) in self.symbol.modules().chunks_exact(self.symbol.width()).enumerate() {
             // One SVG rectangle command represents each horizontal run of dark modules.
-            let mut x = 0;
-
-            while x < symbol_width {
-                if !module_row[x] {
-                    x += 1;
-                    continue;
-                }
-
-                let start = x;
-
-                while x < symbol_width && module_row[x] {
-                    x += 1;
-                }
-
+            for (start, end) in dark_runs(modules) {
                 let output_x = layout.margin_x + start * layout.scale;
                 let output_y = layout.margin_y + y * layout.scale;
-                let width = (x - start) * layout.scale;
+                let width = (end - start) * layout.scale;
 
-                write!(
-                    writer,
-                    "M{output_x} {output_y}h{width}v{}H{output_x}V{output_y}",
-                    layout.scale
-                )?;
+                write!(writer, "M{output_x} {output_y}h{width}v{}H{output_x}z", layout.scale)?;
             }
         }
         writer.write_str("\"/>\n</svg>")
@@ -297,30 +264,32 @@ impl<'a> Renderer<'a> {
     }
 
     #[cfg(feature = "image")]
-    /// Writes a grayscale PNG image to a writer, then flushes it.
+    /// Writes a 1-bit grayscale PNG image to a writer, then flushes it.
     pub fn write_png<W: IoWrite>(self, writer: W) -> Result<(), RenderError> {
         let width = u32::try_from(self.width).map_err(|_| RenderError::ImageSizeTooLarge)?;
         let height = u32::try_from(self.height).map_err(|_| RenderError::ImageSizeTooLarge)?;
-        let image = self.to_luma8()?;
-        let mut writer = ErrorKeepingWriter {
-            inner: writer, error: None
-        };
-        let result =
-            PngEncoder::new_with_quality(&mut writer, CompressionType::Best, FilterType::NoFilter)
-                .write_image(&image, width, height, ColorType::L8.into());
+        let image = self.draw_pixels(self.width.div_ceil(8), |row, start, end| {
+            for x in start..end {
+                row[x / 8] &= !(0x80 >> (x % 8));
+            }
+        })?;
+        let mut encoder = png::Encoder::new(writer, width, height);
 
-        // The PNG encoder ignores the write error of its final chunk, so the kept error is checked before its result.
-        if let Some(error) = writer.error.take() {
-            return Err(error.into());
-        }
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::One);
+        // The compression level also selects a filter, so the filter is set after it.
+        encoder.set_compression(png::Compression::High);
+        encoder.set_filter(png::Filter::NoFilter);
 
-        result?;
-        writer.inner.flush()?;
-        Ok(())
+        let mut writer = encoder.write_header().map_err(png_error)?;
+
+        writer.write_image_data(&image).map_err(png_error)?;
+        // Dropping the writer would ignore the errors of the final chunk and the flush.
+        writer.finish().map_err(png_error)
     }
 
     #[cfg(feature = "image")]
-    /// Renders a grayscale PNG image into a byte vector.
+    /// Renders a 1-bit grayscale PNG image into a byte vector.
     pub fn to_png_vec(self) -> Result<Vec<u8>, RenderError> {
         let mut bytes = Vec::with_capacity(4096);
 
@@ -462,6 +431,26 @@ impl fmt::Display for Renderer<'_> {
     }
 }
 
+// Returns the start and the end of every run of dark modules in one row.
+#[inline]
+fn dark_runs(modules: &[bool]) -> impl Iterator<Item = (usize, usize)> {
+    let mut position = 0;
+
+    core::iter::from_fn(move || {
+        while !*modules.get(position)? {
+            position += 1;
+        }
+
+        let start = position;
+
+        while modules.get(position) == Some(&true) {
+            position += 1;
+        }
+
+        Some((start, position))
+    })
+}
+
 // Writes text as XML 1.0 character data.
 // Characters that XML 1.0 does not allow, even as character references, are replaced with U+FFFD.
 fn write_xml_text<W: fmt::Write>(writer: &mut W, text: &str) -> fmt::Result {
@@ -504,45 +493,12 @@ impl<W: IoWrite> fmt::Write for IoFmtWriter<W> {
     }
 }
 
-// Keeps the first write error, because an encoder may ignore errors that it cannot return.
+// Keeps write errors as I/O errors, and wraps every other PNG error in the public image error type.
 #[cfg(feature = "image")]
-struct ErrorKeepingWriter<W> {
-    inner: W,
-    error: Option<io::Error>,
-}
-
-#[cfg(feature = "image")]
-impl<W: IoWrite> ErrorKeepingWriter<W> {
-    fn keep<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
-        result.map_err(|error| {
-            let kind = error.kind();
-
-            self.error.get_or_insert(error);
-            kind.into()
-        })
-    }
-}
-
-#[cfg(feature = "image")]
-impl<W: IoWrite> IoWrite for ErrorKeepingWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self.inner.write(bytes) {
-            // An interrupted write is retried by `write_all`, so it is not a failure yet.
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
-            result => self.keep(result),
-        }
-    }
-
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let result = self.inner.write_all(bytes);
-
-        self.keep(result)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let result = self.inner.flush();
-
-        self.keep(result)
+fn png_error(error: png::EncodingError) -> RenderError {
+    match error {
+        png::EncodingError::IoError(error) => error.into(),
+        error => ImageError::Encoding(EncodingError::new(ImageFormat::Png.into(), error)).into(),
     }
 }
 
