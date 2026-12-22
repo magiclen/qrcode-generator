@@ -364,9 +364,7 @@ impl RmqrVersion {
                 candidate += 1;
             }
 
-            let swap = versions[index];
-            versions[index] = versions[smallest];
-            versions[smallest] = swap;
+            versions.swap(index, smallest);
             index += 1;
         }
 
