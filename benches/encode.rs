@@ -47,6 +47,17 @@ fn qr_text_structured_append(bencher: &mut Bencher) {
     bencher.iter(|| encoder.encode_text_with_structured_append(black_box(text.as_str())).unwrap());
 }
 
+// Bytes that need more than ten symbols exercise the partition search with many possible split points.
+fn qr_bytes_structured_append_many(bencher: &mut Bencher) {
+    let data = b"structured append payload, ".repeat(330);
+    let encoder = qr::Encoder::new(qr::ErrorCorrection::Low)
+        .version_range(qr::Version::MIN..=qr::Version::new(20).unwrap());
+
+    assert!(encoder.encode_bytes_with_structured_append(&data).unwrap().len() > 10);
+
+    bencher.iter(|| encoder.encode_bytes_with_structured_append(black_box(&data)).unwrap());
+}
+
 // Micro QR selects a small symbol and a mask by score.
 fn micro_text(bencher: &mut Bencher) {
     let encoder = micro::Encoder::new(micro::ErrorCorrection::Low);
@@ -89,6 +100,7 @@ benchmark_group!(
     qr_bytes_large,
     qr_segments,
     qr_text_structured_append,
+    qr_bytes_structured_append_many,
     micro_text,
     micro_unicode_rejection,
     auto_unicode_fallback,

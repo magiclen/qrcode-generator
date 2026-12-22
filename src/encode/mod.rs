@@ -1161,7 +1161,14 @@ impl QrEncoder {
 
         ensure_input_length(text.chars().count(), capacity, capacity_bits, 1)?;
 
-        self.encode_optimized_text(text, None, optimizer::Start::Free)
+        let tables = optimizer::TextTables::new(text, self.fnc1.is_some());
+
+        self.encode_qr_range(
+            |version| {
+                optimizer::text(&tables, optimizer::Profile::qr(version), optimizer::Start::Free)
+            },
+            None,
+        )
     }
 
     /// Encodes a value after converting it to its QR Code text representation.
@@ -1231,7 +1238,7 @@ impl QrEncoder {
 
         // Ties keep the layout without ECI headers, which is listed first.
         for regime in SequenceRegime::ALL {
-            if let Some(candidate) = self.structured_text_plans(parts, regime)?
+            if let Some(candidate) = self.structured_text_plans(parts, regime)
                 && selected.as_ref().is_none_or(|selected| {
                     (candidate.version, candidate.area) < (selected.version, selected.area)
                 })
@@ -1280,35 +1287,25 @@ impl QrEncoder {
         &self,
         text: &str,
         start: optimizer::Start,
-    ) -> Result<Option<(QrVersion, Vec<Segment>)>, EncodeError> {
-        if self.versions.start() > self.versions.end() {
-            return Err(EncodeError::InvalidVersionRange);
-        }
-
-        // Only the presence of the header matters for the fit check, so the metadata values are placeholders.
-        let header = StructuredAppendInfo {
-            index: 0, total: 16, parity: 0
-        };
-        let range = self.versions.clone();
+    ) -> Option<(QrVersion, Vec<Segment>)> {
         let tables = optimizer::TextTables::new(text, self.fnc1.is_some());
         let mut cache = GroupCache::new(|version| {
             optimizer::text(&tables, optimizer::Profile::qr(version), start)
         });
 
-        for value in range.start().0..=range.end().0 {
+        for value in self.versions.start().0..=self.versions.end().0 {
             let version = QrVersion(value);
 
             // A start without ECI headers has no plan for characters that need one.
-            let Ok(segments) = cache.get(version) else {
-                return Ok(None);
-            };
+            let segments = cache.get(version).ok()?;
 
-            if model2::fits(segments, version, self.error_correction, self.fnc1, Some(header)) {
-                return Ok(Some((version, segments.to_vec())));
+            if model2::used_bits(segments, version, self.error_correction, self.fnc1, true).is_ok()
+            {
+                return Some((version, segments.to_vec()));
             }
         }
 
-        Ok(None)
+        None
     }
 
     // Plans every caller-selected part in one ECI layout, minimizing the largest version and then the total area.
@@ -1317,9 +1314,9 @@ impl QrEncoder {
         &self,
         parts: &[&str],
         regime: SequenceRegime,
-    ) -> Result<Option<SequencePlan>, EncodeError> {
-        if !regime.suits(&parts.concat()) {
-            return Ok(None);
+    ) -> Option<SequencePlan> {
+        if !regime.suits(parts) {
+            return None;
         }
 
         // Candidate plans of each part, indexed by whether an ECI is in force before it.
@@ -1335,7 +1332,7 @@ impl QrEncoder {
                 }
 
                 for &(start, _) in regime.starts(eci_in_force) {
-                    if let Some((version, segments)) = self.qr_structured_plan(part, start)? {
+                    if let Some((version, segments)) = self.qr_structured_plan(part, start) {
                         let leaves_eci = eci_in_force
                             || segments.iter().any(|segment| segment.mode == Mode::Eci);
 
@@ -1405,52 +1402,59 @@ impl QrEncoder {
 
             plans.reverse();
 
-            return Ok(Some(SequencePlan {
+            return Some(SequencePlan {
                 version: cap,
                 area,
                 parts: plans,
-            }));
+            });
         }
 
-        Ok(None)
+        None
     }
 
     // Reproduces the capacity error of the first part that no version can hold.
+    // The layout without ECI headers has the cheapest plans whenever it suits the text, so only the first suitable layout is measured.
     fn structured_text_error(&self, parts: &[&str]) -> EncodeError {
         let version = *self.versions.end();
-        let capacity_error = EncodeError::DataTooLong {
-            required_bits: None,
-            capacity_bits: model2::data_codewords(version, self.error_correction) * 8,
-        };
+        let regime = SequenceRegime::ALL
+            .into_iter()
+            .find(|regime| regime.suits(parts))
+            .expect("the standard layout suits every text");
+        let mut eci_in_force = false;
 
-        // Later parts may have to restate an ECI, so they are measured with an explicit one.
-        for (index, part) in parts.iter().enumerate() {
-            let start =
-                if index == 0 { optimizer::Start::Default } else { optimizer::Start::Explicit };
+        for part in parts {
             let tables = optimizer::TextTables::new(part, self.fnc1.is_some());
-            let Ok(segments) = optimizer::text(&tables, optimizer::Profile::qr(version), start)
-            else {
-                continue;
-            };
+            let mut result = Ok(eci_in_force);
 
-            if let Err(error) = model2::encode(
-                &segments,
-                version,
-                self.error_correction,
-                self.mask,
-                false,
-                self.fnc1,
-                Some(StructuredAppendInfo {
-                    index:  index as u8,
-                    total:  parts.len() as u8,
-                    parity: 0,
-                }),
-            ) {
-                return error;
+            // The starts that keep the sequence free of an ECI come first, and the last start has the cheapest plan.
+            for &(start, leaves_eci) in regime.starts(eci_in_force) {
+                result = optimizer::text(&tables, optimizer::Profile::qr(version), start)
+                    .and_then(|segments| {
+                        model2::used_bits(
+                            &segments,
+                            version,
+                            self.error_correction,
+                            self.fnc1,
+                            true,
+                        )
+                    })
+                    .map(|_| leaves_eci);
+
+                if result.is_ok() {
+                    break;
+                }
+            }
+
+            match result {
+                Ok(leaves_eci) => eci_in_force = leaves_eci,
+                Err(error) => return error,
             }
         }
 
-        capacity_error
+        EncodeError::DataTooLong {
+            required_bits: None,
+            capacity_bits: model2::data_codewords(version, self.error_correction) * 8,
+        }
     }
 
     /// Encodes caller-selected segment parts as one Structured Append sequence.
@@ -1513,20 +1517,18 @@ impl QrEncoder {
             Err(error) => return Err(error),
         }
 
-        let range = self.structured_append_range()?;
+        let range = self.versions.clone();
         let (capacity, capacity_bits) = self.input_capacity_upper_bound(true)?;
 
         ensure_input_length(data.len(), capacity, capacity_bits, 16)?;
 
-        // Partitioning failures replace internal placeholder errors with the full sequence capacity.
         let sequence_capacity_error = || EncodeError::DataTooLong {
             required_bits: None,
             capacity_bits: model2::data_codewords(*range.end(), self.error_correction) * 8 * 16,
         };
 
-        let reach = self.qr_character_upper_bound(*range.end());
-        let mut costs = PrefixCosts::new(|start: usize, version, ()| {
-            let end = data.len().min(start.saturating_add(reach));
+        let mut lengths = PartLengths::new(self, |start: usize, version, ()| {
+            let end = data.len().min(start.saturating_add(self.qr_character_upper_bound(version)));
 
             optimizer::byte_costs(
                 &data[start..end],
@@ -1537,22 +1539,22 @@ impl QrEncoder {
 
         // Greedy maximum-size parts determine the minimum possible symbol count.
         let minimum_parts = self
-            .minimum_byte_parts(&mut costs, data.len(), range.clone())
+            .minimum_byte_parts(&mut lengths, data.len(), range.clone())
             .ok_or_else(sequence_capacity_error)?;
 
         let candidate = smallest_version_cap(&range, |candidate| {
-            self.minimum_byte_parts(&mut costs, data.len(), *range.start()..=candidate)
+            self.minimum_byte_parts(&mut lengths, data.len(), *range.start()..=candidate)
                 == Some(minimum_parts)
         })
         .ok_or_else(sequence_capacity_error)?;
         let parts = self
             .minimum_area_byte_partition(
-                &mut costs,
+                &mut lengths,
                 data.len(),
                 minimum_parts,
                 *range.start()..=candidate,
             )
-            .map_err(|_| sequence_capacity_error())?;
+            .ok_or_else(sequence_capacity_error)?;
 
         let slices: Vec<&[u8]> = parts.into_iter().map(|(start, end)| &data[start..end]).collect();
 
@@ -1576,15 +1578,14 @@ impl QrEncoder {
             Err(error) => return Err(error),
         }
 
-        let range = self.structured_append_range()?;
+        let range = self.versions.clone();
         let (capacity, capacity_bits) = self.input_capacity_upper_bound(true)?;
 
         ensure_input_length(text.chars().count(), capacity, capacity_bits, 16)?;
 
         let input = SplitText::new(text);
-        let reach = self.qr_character_upper_bound(*range.end());
-        let mut costs = PrefixCosts::new(|start: usize, version, mode| {
-            let end = input.len().min(start.saturating_add(reach));
+        let mut lengths = PartLengths::new(self, |start: usize, version, mode| {
+            let end = input.len().min(start.saturating_add(self.qr_character_upper_bound(version)));
 
             optimizer::text_costs(
                 input.slice(start, end),
@@ -1594,7 +1595,6 @@ impl QrEncoder {
             )
         });
 
-        // Partitioning failures replace internal placeholder errors with the full sequence capacity.
         let sequence_capacity_error = || EncodeError::DataTooLong {
             required_bits: None,
             capacity_bits: model2::data_codewords(*range.end(), self.error_correction) * 8 * 16,
@@ -1605,13 +1605,13 @@ impl QrEncoder {
         let mut selected: Option<SequencePartition> = None;
 
         for regime in SequenceRegime::ALL {
-            if !regime.suits(text) {
+            if !regime.suits(&[text]) {
                 continue;
             }
 
             // Text partitions use scalar boundaries so no UTF-8 character is split between symbols.
             let Some(minimum_parts) =
-                self.minimum_text_parts(&input, &mut costs, range.clone(), regime)
+                self.minimum_text_parts(&input, &mut lengths, range.clone(), regime)
             else {
                 continue;
             };
@@ -1621,7 +1621,7 @@ impl QrEncoder {
             }
 
             let Some(candidate) = smallest_version_cap(&range, |candidate| {
-                self.minimum_text_parts(&input, &mut costs, *range.start()..=candidate, regime)
+                self.minimum_text_parts(&input, &mut lengths, *range.start()..=candidate, regime)
                     == Some(minimum_parts)
             }) else {
                 continue;
@@ -1630,12 +1630,12 @@ impl QrEncoder {
             let (area, parts) = self
                 .minimum_area_text_partition(
                     &input,
-                    &mut costs,
+                    &mut lengths,
                     minimum_parts,
                     *range.start()..=candidate,
                     regime,
                 )
-                .map_err(|_| sequence_capacity_error())?;
+                .ok_or_else(sequence_capacity_error)?;
 
             if selected.as_ref().is_none_or(|selected| {
                 (minimum_parts, candidate, area) < (selected.count, selected.version, selected.area)
@@ -1654,14 +1654,6 @@ impl QrEncoder {
         let slices: Vec<&str> =
             parts.into_iter().map(|(start, end)| input.slice(start, end)).collect();
         self.encode_structured_append_text(&slices)
-    }
-
-    fn structured_append_range(&self) -> Result<RangeInclusive<QrVersion>, EncodeError> {
-        if self.versions.start() > self.versions.end() {
-            Err(EncodeError::InvalidVersionRange)
-        } else {
-            Ok(self.versions.clone())
-        }
     }
 
     fn input_capacity_upper_bound(
@@ -1689,7 +1681,7 @@ impl QrEncoder {
     // Counts the fewest byte parts by taking the longest part that fits each time.
     fn minimum_byte_parts<F>(
         &self,
-        costs: &mut PrefixCosts<(), F>,
+        lengths: &mut PartLengths<'_, (), F>,
         length: usize,
         range: RangeInclusive<QrVersion>,
     ) -> Option<usize>
@@ -1703,7 +1695,7 @@ impl QrEncoder {
                 return None;
             }
 
-            start = self.farthest_part_end(costs, start, (), range.clone())?;
+            start = self.farthest_part_end(lengths, start, (), range.clone())?;
             count += 1;
         }
 
@@ -1713,7 +1705,7 @@ impl QrEncoder {
     // Finds the farthest end of a Structured Append part from `start` that fits some version in the range.
     fn farthest_part_end<K, F>(
         &self,
-        costs: &mut PrefixCosts<K, F>,
+        lengths: &mut PartLengths<'_, K, F>,
         start: usize,
         key: K,
         range: RangeInclusive<QrVersion>,
@@ -1721,31 +1713,18 @@ impl QrEncoder {
     where
         K: Copy + Ord,
         F: FnMut(usize, QrVersion, K) -> Vec<Option<usize>>, {
-        let header_bits = model2::header_bits(self.fnc1, true);
-        let mut result = None;
+        let length = (range.start().value()..=range.end().value())
+            .map(|value| lengths.get(start, QrVersion(value), key))
+            .max()?;
 
-        for value in range.start().value()..=range.end().value() {
-            let version = QrVersion(value);
-            let capacity_bits = model2::data_codewords(version, self.error_correction) * 8;
-
-            // Prefix costs never decrease, so the prefixes that fit all come before the ones that do not.
-            let count = costs.get(start, version, key)[1..].partition_point(|cost| {
-                cost.is_some_and(|bits| header_bits + bits <= capacity_bits)
-            });
-
-            if count > 0 {
-                result = result.max(Some(start + count));
-            }
-        }
-
-        result
+        (length > 0).then_some(start + length)
     }
 
     // Counts the fewest parts of one ECI layout, keeping per layer the farthest end with and without an ECI in force.
     fn minimum_text_parts<F>(
         &self,
         input: &SplitText<'_>,
-        costs: &mut PrefixCosts<optimizer::Start, F>,
+        lengths: &mut PartLengths<'_, optimizer::Start, F>,
         range: RangeInclusive<QrVersion>,
         regime: SequenceRegime,
     ) -> Option<usize>
@@ -1759,7 +1738,7 @@ impl QrEncoder {
 
             for &(start, eci_in_force) in &layer {
                 for (end, leaves_eci) in self
-                    .text_part_ends(input, costs, start, eci_in_force, regime, range.clone())
+                    .text_part_ends(input, lengths, start, eci_in_force, regime, range.clone())
                     .into_iter()
                     .flatten()
                 {
@@ -1798,7 +1777,7 @@ impl QrEncoder {
     fn text_part_ends<F>(
         &self,
         input: &SplitText<'_>,
-        costs: &mut PrefixCosts<optimizer::Start, F>,
+        lengths: &mut PartLengths<'_, optimizer::Start, F>,
         start: usize,
         eci_in_force: bool,
         regime: SequenceRegime,
@@ -1818,7 +1797,7 @@ impl QrEncoder {
                 continue;
             }
 
-            let end = self.farthest_part_end(costs, start, mode, range.clone());
+            let end = self.farthest_part_end(lengths, start, mode, range.clone());
 
             if let Some(end) = end
                 && farthest.is_none_or(|farthest| end > farthest)
@@ -1833,35 +1812,48 @@ impl QrEncoder {
 
     fn minimum_area_byte_partition<F>(
         &self,
-        costs: &mut PrefixCosts<(), F>,
+        lengths: &mut PartLengths<'_, (), F>,
         length: usize,
         part_count: usize,
         range: RangeInclusive<QrVersion>,
-    ) -> Result<Vec<(usize, usize)>, EncodeError>
+    ) -> Option<Vec<(usize, usize)>>
     where
         F: FnMut(usize, QrVersion, ()) -> Vec<Option<usize>>, {
+        let earliest_starts = earliest_part_starts(length, part_count, |start| {
+            self.farthest_part_end(lengths, start, (), range.clone())
+        });
+
         // Byte data never declares an ECI, so every part ends without one in force.
-        let (_, parts) = minimum_area_partition(length, part_count, range, |start, _, version| {
-            let end = self.farthest_part_end(costs, start, (), version..=version);
+        let (_, parts) = minimum_area_partition(&earliest_starts, range, |start, _, version| {
+            let end = self.farthest_part_end(lengths, start, (), version..=version);
 
             [end.map(|end| (end, false)), None]
         })?;
 
-        Ok(parts)
+        Some(parts)
     }
 
     fn minimum_area_text_partition<F>(
         &self,
         input: &SplitText<'_>,
-        costs: &mut PrefixCosts<optimizer::Start, F>,
+        lengths: &mut PartLengths<'_, optimizer::Start, F>,
         part_count: usize,
         range: RangeInclusive<QrVersion>,
         regime: SequenceRegime,
-    ) -> Result<(usize, Vec<(usize, usize)>), EncodeError>
+    ) -> Option<(usize, Vec<(usize, usize)>)>
     where
         F: FnMut(usize, QrVersion, optimizer::Start) -> Vec<Option<usize>>, {
-        minimum_area_partition(input.len(), part_count, range, |start, eci_in_force, version| {
-            self.text_part_ends(input, costs, start, eci_in_force, regime, version..=version)
+        // A part reaches farthest without an ECI in force, so the boundaries hold for both states.
+        let earliest_starts = earliest_part_starts(input.len(), part_count, |start| {
+            self.text_part_ends(input, lengths, start, false, regime, range.clone())
+                .into_iter()
+                .flatten()
+                .map(|(end, _)| end)
+                .max()
+        });
+
+        minimum_area_partition(&earliest_starts, range, |start, eci_in_force, version| {
+            self.text_part_ends(input, lengths, start, eci_in_force, regime, version..=version)
         })
     }
 
@@ -1876,43 +1868,26 @@ impl QrEncoder {
         structured_append: Option<StructuredAppendInfo>,
     ) -> Result<Symbol, EncodeError> {
         self.encode_qr_range(
-            self.versions.clone(),
             |version| optimizer::bytes(data, optimizer::Profile::qr(version), self.fnc1.is_some()),
-            structured_append,
-        )
-    }
-
-    fn encode_optimized_text(
-        &self,
-        text: &str,
-        structured_append: Option<StructuredAppendInfo>,
-        start: optimizer::Start,
-    ) -> Result<Symbol, EncodeError> {
-        let tables = optimizer::TextTables::new(text, self.fnc1.is_some());
-
-        self.encode_qr_range(
-            self.versions.clone(),
-            |version| optimizer::text(&tables, optimizer::Profile::qr(version), start),
             structured_append,
         )
     }
 
     fn encode_qr_range<F>(
         &self,
-        range: RangeInclusive<QrVersion>,
         segments: F,
         structured_append: Option<StructuredAppendInfo>,
     ) -> Result<Symbol, EncodeError>
     where
         F: FnMut(QrVersion) -> Result<Vec<Segment>, EncodeError>, {
-        if range.start() > range.end() {
+        if self.versions.start() > self.versions.end() {
             return Err(EncodeError::InvalidVersionRange);
         }
 
         let mut cache = GroupCache::new(segments);
         let mut last_error = None;
 
-        for value in range.start().0..=range.end().0 {
+        for value in self.versions.start().0..=self.versions.end().0 {
             let version = QrVersion(value);
             let candidate = cache.get(version)?;
 
@@ -1946,7 +1921,7 @@ impl QrEncoder {
     ) -> Result<Symbol, EncodeError> {
         let segments = normalize_fnc1_segments(segments, self.fnc1.is_some())?;
 
-        self.encode_qr_range(self.versions.clone(), |_| Ok(segments.to_vec()), structured_append)
+        self.encode_qr_range(|_| Ok(segments.to_vec()), structured_append)
     }
 }
 
@@ -2382,15 +2357,47 @@ struct PartitionState {
     eci_in_force: bool,
 }
 
-// Finds the partition into exactly `part_count` parts with the smallest total symbol area, and returns that area with the parts.
+// Finds the earliest start from which each number of parts can still reach the end, indexed by that number.
+// A later start never reaches less far, so every boundary can be bisected.
+#[cfg(feature = "qr")]
+fn earliest_part_starts<F>(length: usize, part_count: usize, mut farthest_end: F) -> Vec<usize>
+where
+    F: FnMut(usize) -> Option<usize>, {
+    let mut result = Vec::with_capacity(part_count);
+    let mut target = length;
+
+    result.push(target);
+
+    for _ in 1..part_count {
+        let mut low = 0;
+        let mut high = target;
+
+        while low < high {
+            let middle = low + (high - low) / 2;
+
+            if farthest_end(middle).is_some_and(|end| end >= target) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+
+        target = low;
+        result.push(target);
+    }
+
+    result
+}
+
+// Finds the partition with the smallest total symbol area, and returns that area with the parts.
+// `earliest_starts` holds one entry per part, so states that the remaining parts cannot finish are dropped early.
 // `part_ends` lists the farthest ends one part can reach from a start in one version, each with the ECI state it leaves.
 #[cfg(feature = "qr")]
 fn minimum_area_partition<F>(
-    length: usize,
-    part_count: usize,
+    earliest_starts: &[usize],
     range: RangeInclusive<QrVersion>,
     mut part_ends: F,
-) -> Result<(usize, Vec<(usize, usize)>), EncodeError>
+) -> Option<(usize, Vec<(usize, usize)>)>
 where
     F: FnMut(usize, bool, QrVersion) -> [Option<(usize, bool)>; 2], {
     // Each layer represents one additional symbol in the fixed-size Structured Append sequence.
@@ -2401,7 +2408,7 @@ where
         eci_in_force: false,
     }]];
 
-    for _ in 0..part_count {
+    for &earliest_end in earliest_starts.iter().rev() {
         let previous_layer = layers.last().expect("the initial layer exists");
         let mut by_end = BTreeMap::new();
 
@@ -2413,6 +2420,10 @@ where
                 for (end, eci_in_force) in
                     part_ends(state.end, state.eci_in_force, version).into_iter().flatten()
                 {
+                    if end < earliest_end {
+                        continue;
+                    }
+
                     let candidate = PartitionState {
                         end,
                         area: state.area + size * size,
@@ -2452,29 +2463,20 @@ where
         }
 
         layer.reverse();
-
-        if layer.is_empty() {
-            return Err(EncodeError::DataTooLong {
-                required_bits: None, capacity_bits: 0
-            });
-        }
-
         layers.push(layer);
     }
 
-    let (mut state_index, area) = layers[part_count]
+    // Every state of the last layer ends at the end of the data.
+    let (mut state_index, area) = layers
+        .last()?
         .iter()
         .enumerate()
-        .filter(|(_, state)| state.end == length)
         .map(|(index, state)| (index, state.area))
-        .min_by_key(|&(_, area)| area)
-        .ok_or(EncodeError::DataTooLong {
-            required_bits: None, capacity_bits: 0
-        })?;
+        .min_by_key(|&(_, area)| area)?;
 
-    let mut result = Vec::with_capacity(part_count);
+    let mut result = Vec::with_capacity(earliest_starts.len());
 
-    for layer_index in (1..=part_count).rev() {
+    for layer_index in (1..layers.len()).rev() {
         let state = layers[layer_index][state_index];
         let previous = layers[layer_index - 1][state.previous];
         result.push((previous.end, state.end));
@@ -2483,7 +2485,7 @@ where
 
     result.reverse();
 
-    Ok((area, result))
+    Some((area, result))
 }
 
 // Finds the smallest largest version that still reaches the wanted symbol count, because raising it never adds symbols.
@@ -2533,6 +2535,10 @@ const fn candidate_rejection(error: &EncodeError) -> bool {
             | EncodeError::TextNotRepresentable { .. }
     )
 }
+
+// The first version of each character count indicator group, followed by the end of the last group.
+#[cfg(feature = "qr")]
+const VERSION_GROUP_STARTS: [u8; 4] = [1, 10, 27, 41];
 
 #[cfg(feature = "qr")]
 #[inline]
@@ -2585,34 +2591,56 @@ const fn validate_part_count(count: usize) -> Result<(), EncodeError> {
     }
 }
 
-// Caches the fewest bits of every prefix from one start per version group and key, so partition probes share one optimizer run.
+// Caches the longest part from one start per version group and key, so partition probes share one optimizer run.
 #[cfg(feature = "qr")]
-struct PrefixCosts<K, F> {
-    compute: F,
-    costs:   BTreeMap<(usize, usize, K), Vec<Option<usize>>>,
+struct PartLengths<'a, K, F> {
+    encoder: &'a QrEncoder,
+    costs:   F,
+    lengths: BTreeMap<(usize, usize, K), [usize; 17]>,
 }
 
 #[cfg(feature = "qr")]
-impl<K: Copy + Ord, F: FnMut(usize, QrVersion, K) -> Vec<Option<usize>>> PrefixCosts<K, F> {
+impl<'a, K: Copy + Ord, F: FnMut(usize, QrVersion, K) -> Vec<Option<usize>>> PartLengths<'a, K, F> {
+    // `costs` returns the fewest bits of every prefix from a start, for prefixes up to the capacity of the version.
     #[inline]
-    fn new(compute: F) -> Self {
+    fn new(encoder: &'a QrEncoder, costs: F) -> Self {
         Self {
-            compute,
-            costs: BTreeMap::new(),
+            encoder,
+            costs,
+            lengths: BTreeMap::new(),
         }
     }
 
-    // Returns the prefix costs from `start`, indexed by the prefix length, using the profile of the version group.
-    fn get(&mut self, start: usize, version: QrVersion, key: K) -> &[Option<usize>] {
-        let compute = &mut self.compute;
+    // Returns the length of the longest part from `start` that fits the version, or zero when none fits.
+    fn get(&mut self, start: usize, version: QrVersion, key: K) -> usize {
+        let group = version_group(version);
+        let first = VERSION_GROUP_STARTS[group];
 
-        self.costs
-            .entry((start, version_group(version), key))
-            .or_insert_with(|| compute(start, version, key))
+        let lengths = self.lengths.entry((start, group, key)).or_insert_with(|| {
+            let encoder = self.encoder;
+            // Probes ask for different version ranges, so an entry covers every version of the group that the encoder may use.
+            let last = (VERSION_GROUP_STARTS[group + 1] - 1).min(encoder.versions.end().value());
+            let costs = (self.costs)(start, QrVersion(last), key);
+            let header_bits = model2::header_bits(encoder.fnc1, true);
+            let mut lengths = [0; 17];
+
+            for (length, value) in lengths.iter_mut().zip(first..=last) {
+                let capacity_bits =
+                    model2::data_codewords(QrVersion(value), encoder.error_correction) * 8;
+
+                // Prefix costs never decrease, so the prefixes that fit all come before the ones that do not.
+                *length = costs[1..].partition_point(|cost| {
+                    cost.is_some_and(|bits| header_bits + bits <= capacity_bits)
+                });
+            }
+
+            lengths
+        });
+
+        lengths[usize::from(version.value() - first)]
     }
 }
 
-// A text prepared for Structured Append splitting at character boundaries.
 #[cfg(feature = "qr")]
 struct SplitText<'a> {
     text:            &'a str,
@@ -2719,15 +2747,22 @@ impl SequenceRegime {
 
     // Reports whether this layout can hold every character and may do better than the standard layout.
     #[cfg_attr(not(feature = "kanji"), allow(unused_variables))]
-    fn suits(self, text: &str) -> bool {
+    fn suits(self, parts: &[&str]) -> bool {
         match self {
             // Without any Kanji character, the standard layout already covers every plan without ECI headers.
             #[cfg(feature = "kanji")]
             Self::Legacy => {
-                text.chars().any(|character| kanji_encoding(character).is_some())
-                    && text.chars().all(|character| {
-                        is_legacy_byte_character(character) || kanji_encoding(character).is_some()
-                    })
+                let mut has_kanji = false;
+
+                for character in parts.iter().flat_map(|part| part.chars()) {
+                    if kanji_encoding(character).is_some() {
+                        has_kanji = true;
+                    } else if !is_legacy_byte_character(character) {
+                        return false;
+                    }
+                }
+
+                has_kanji
             },
             Self::Standard => true,
         }

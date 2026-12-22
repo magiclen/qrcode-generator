@@ -20,15 +20,9 @@ pub(crate) fn encode(
     fnc1: Option<Fnc1>,
     structured_append: Option<StructuredAppendInfo>,
 ) -> Result<Symbol, EncodeError> {
-    let used_bits = total_bits(segments, version, error_correction, fnc1, structured_append)?;
+    let used_bits =
+        used_bits(segments, version, error_correction, fnc1, structured_append.is_some())?;
     let mut capacity_bits = data_codewords(version, error_correction) * 8;
-
-    if used_bits > capacity_bits {
-        return Err(EncodeError::DataTooLong {
-            required_bits: Some(used_bits),
-            capacity_bits,
-        });
-    }
 
     if boost_error_correction {
         for candidate in
@@ -140,28 +134,16 @@ pub(crate) fn encode(
     })
 }
 
-// Reports whether the segments fit the version at the given error correction level.
-pub(crate) fn fits(
+// Returns the bits that the headers and the segments need, or the capacity error when they do not fit the version.
+pub(crate) fn used_bits(
     segments: &[Segment],
     version: QrVersion,
     error_correction: QrErrorCorrection,
     fnc1: Option<Fnc1>,
-    structured_append: Option<StructuredAppendInfo>,
-) -> bool {
-    matches!(
-        total_bits(segments, version, error_correction, fnc1, structured_append),
-        Ok(used_bits) if used_bits <= data_codewords(version, error_correction) * 8
-    )
-}
-
-fn total_bits(
-    segments: &[Segment],
-    version: QrVersion,
-    error_correction: QrErrorCorrection,
-    fnc1: Option<Fnc1>,
-    structured_append: Option<StructuredAppendInfo>,
+    structured_append: bool,
 ) -> Result<usize, EncodeError> {
-    let mut result = header_bits(fnc1, structured_append.is_some());
+    let capacity_bits = data_codewords(version, error_correction) * 8;
+    let mut result = header_bits(fnc1, structured_append);
 
     for segment in segments {
         let cci = segment.mode.cci_bits(version);
@@ -169,17 +151,25 @@ fn total_bits(
         if segment.mode != Mode::Eci && segment.character_count >= 1usize << cci {
             return Err(EncodeError::DataTooLong {
                 required_bits: None,
-                capacity_bits: data_codewords(version, error_correction) * 8,
+                capacity_bits,
             });
         }
 
         result = result.checked_add(4 + usize::from(cci) + segment.bits.len()).ok_or(
             EncodeError::DataTooLong {
                 required_bits: None,
-                capacity_bits: data_codewords(version, error_correction) * 8,
+                capacity_bits,
             },
         )?;
     }
+
+    if result > capacity_bits {
+        return Err(EncodeError::DataTooLong {
+            required_bits: Some(result),
+            capacity_bits,
+        });
+    }
+
     Ok(result)
 }
 
