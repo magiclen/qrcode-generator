@@ -32,6 +32,9 @@ jobs:
           - --no-default-features --features qr --features micro-qr
           - --no-default-features --features rmqr
           - --no-default-features --features qr --features kanji
+          - --no-default-features --features micro-qr --features kanji
+          - --no-default-features --features rmqr --features kanji
+          - --no-default-features --features url
           - --all-features
     name: Test ${{ matrix.toolchain }} on ${{ matrix.os }} (${{ matrix.features }})
     runs-on: ${{ matrix.os }}
