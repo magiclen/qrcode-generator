@@ -264,6 +264,19 @@ fn image_dimensions_are_checked_before_allocating_pixels() {
     ));
 }
 
+// A pixel buffer that no allocation can hold is an error instead of a panic.
+#[test]
+fn luma_output_rejects_a_size_larger_than_any_allocation() {
+    let symbol = symbol();
+    // The pixel count still fits in `usize`, but it is larger than `isize::MAX`.
+    let size = (isize::MAX as usize).isqrt() + 1;
+
+    assert!(matches!(
+        Renderer::new(&symbol, size).to_luma8(),
+        Err(qrcode_generator::RenderError::ImageSizeTooLarge)
+    ));
+}
+
 // The save APIs write a real SVG and PNG file to disk.
 #[cfg(feature = "std")]
 #[test]

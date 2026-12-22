@@ -285,6 +285,23 @@ fn structured_append_text_declares_eci_only_after_it_is_needed() {
     assert_eq!(encoder.encode_structured_append_segments(&[&first, &second]).unwrap(), symbols);
 }
 
+// The capacity error of a Structured Append sequence measures the first part that does not fit.
+#[test]
+fn structured_append_text_error_reports_the_part_that_does_not_fit() {
+    let second = "b".repeat(15);
+    let third = "c".repeat(20);
+
+    // Each part has 20 bits for Structured Append and 12 bits for the byte mode header, so the second part fills version 1-L exactly.
+    assert_eq!(
+        Err(EncodeError::DataTooLong {
+            required_bits: Some(20 + 12 + 20 * 8), capacity_bits: 152
+        }),
+        Encoder::new(ErrorCorrection::Low)
+            .version(Version::new(1).unwrap())
+            .encode_structured_append_text(&["a", second.as_str(), third.as_str()])
+    );
+}
+
 // A Structured Append sequence shares one parity byte and reassembles to the whole message.
 #[test]
 fn structured_append_metadata_and_payloads_round_trip() {

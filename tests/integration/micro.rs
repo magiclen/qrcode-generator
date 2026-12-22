@@ -91,6 +91,30 @@ fn iso_capacity_boundaries_hold() {
     }
 }
 
+// An error of a version that supports the error correction level is kept over the versions that do not support it.
+#[test]
+fn unsupported_error_correction_does_not_hide_the_capacity_error() {
+    // Only M1 supports error detection, and its six digits need a 3-bit character count and 20 data bits.
+    assert_eq!(
+        Err(EncodeError::DataTooLong {
+            required_bits: Some(23), capacity_bits: 20
+        }),
+        Encoder::new(ErrorCorrection::DetectionOnly)
+            .encode_segments(&[Segment::numeric("123456").unwrap()])
+    );
+
+    // The largest version is reported when no version supports the level.
+    assert_eq!(
+        Err(EncodeError::UnsupportedErrorCorrection {
+            version:          SymbolVersion::Micro(Version::M3),
+            error_correction: ErrorCorrection::Quartile.into(),
+        }),
+        Encoder::new(ErrorCorrection::Quartile)
+            .version_range(Version::M1..=Version::M3)
+            .encode_segments(&[Segment::numeric("1").unwrap()])
+    );
+}
+
 // The M2-L Annex I reference symbol is reproduced module for module.
 #[test]
 fn annex_i_m2_l_matrix_matches() {
