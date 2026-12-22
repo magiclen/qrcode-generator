@@ -202,6 +202,12 @@ impl QrVersion {
     pub const fn value(self) -> u8 {
         self.0
     }
+
+    /// Returns the number of modules on each side.
+    #[inline]
+    pub const fn size(self) -> usize {
+        self.0 as usize * 4 + 17
+    }
 }
 
 /// A Micro QR Code version.
@@ -698,6 +704,11 @@ impl Segment {
             values.push(value);
         }
 
+        Ok(Self::from_alphanumeric_values(&values, data.as_bytes()))
+    }
+
+    // Packs every two values into 11 bits and a leftover value into 6 bits.
+    fn from_alphanumeric_values(values: &[u8], source: &[u8]) -> Self {
         let mut bits = BitBuffer::with_capacity(values.len() * 11 / 2 + 6);
 
         for chunk in values.chunks(2) {
@@ -708,12 +719,12 @@ impl Segment {
             }
         }
 
-        Ok(Self {
+        Self {
             mode: Mode::Alphanumeric,
             character_count: values.len(),
             bits,
-            source: data.as_bytes().to_vec(),
-        })
+            source: source.to_vec(),
+        }
     }
 
     #[cfg(any(feature = "qr", feature = "rmqr"))]
@@ -737,22 +748,7 @@ impl Segment {
             }
         }
 
-        let mut bits = BitBuffer::with_capacity(values.len() * 11 / 2 + 6);
-
-        for chunk in values.chunks(2) {
-            if chunk.len() == 2 {
-                bits.append(u32::from(chunk[0]) * 45 + u32::from(chunk[1]), 11);
-            } else {
-                bits.append(u32::from(chunk[0]), 6);
-            }
-        }
-
-        Ok(Self {
-            mode: Mode::Alphanumeric,
-            character_count: values.len(),
-            bits,
-            source: data.to_vec(),
-        })
+        Ok(Self::from_alphanumeric_values(&values, data))
     }
 
     /// Creates a Byte segment without adding an ECI header.
@@ -1003,7 +999,7 @@ impl Symbol {
     pub const fn width(&self) -> usize {
         match self.version {
             #[cfg(feature = "qr")]
-            SymbolVersion::Qr(version) => version.0 as usize * 4 + 17,
+            SymbolVersion::Qr(version) => version.size(),
             #[cfg(feature = "micro-qr")]
             SymbolVersion::Micro(version) => version.size(),
             #[cfg(feature = "rmqr")]
@@ -1016,7 +1012,7 @@ impl Symbol {
     pub const fn height(&self) -> usize {
         match self.version {
             #[cfg(feature = "qr")]
-            SymbolVersion::Qr(version) => version.0 as usize * 4 + 17,
+            SymbolVersion::Qr(version) => version.size(),
             #[cfg(feature = "micro-qr")]
             SymbolVersion::Micro(version) => version.size(),
             #[cfg(feature = "rmqr")]
@@ -1036,7 +1032,7 @@ impl Symbol {
         self.error_correction
     }
 
-    /// Returns the selected mask number.
+    /// Returns the selected mask number, which is always 0 for Rectangular Micro QR Code because it has one fixed mask.
     #[inline]
     pub const fn mask(&self) -> u8 {
         self.mask
@@ -1184,6 +1180,7 @@ impl QrEncoder {
     /// Encodes explicit segments without changing their boundaries.
     ///
     /// The segments are written as given, so keep a Kanji segment after an explicit Shift JIS ECI segment unless the symbol has no ECI segment at all.
+    /// With FNC1 set, a percent sign in an Alphanumeric segment is literal data and is written doubled, so put a GS separator (`0x1D`) in a Byte segment.
     pub fn encode_segments(&self, segments: &[Segment]) -> Result<Symbol, EncodeError> {
         self.encode_segments_with_header(segments, None)
     }
@@ -1372,7 +1369,7 @@ impl QrEncoder {
                             continue;
                         }
 
-                        let size = usize::from(version.value()) * 4 + 17;
+                        let size = version.size();
                         let candidate = (area + size * size, usize::from(eci_in_force), choice);
                         let slot = &mut best[index + 1][usize::from(*leaves_eci)];
 
@@ -1461,6 +1458,7 @@ impl QrEncoder {
     ///
     /// Each part must include its own ECI headers before the data that needs them; ECI state is not copied from earlier parts.
     /// A Kanji segment without a Shift JIS ECI segment before it reads as Shift JIS only when no part of the sequence has an ECI segment.
+    /// With FNC1 set, a percent sign in an Alphanumeric segment is literal data and is written doubled, so put a GS separator (`0x1D`) in a Byte segment.
     ///
     /// ```rust
     /// use qrcode_generator::{Segment, qr::{EciAssignment, Encoder, ErrorCorrection}};
@@ -1668,12 +1666,7 @@ impl QrEncoder {
         let capacity_bits = model2::data_codewords(version, self.error_correction) * 8;
         let overhead_bits = 4
             + usize::from(Mode::Numeric.cci_bits(version))
-            + usize::from(structured_append) * 20
-            + match self.fnc1 {
-                Some(Fnc1::Gs1) => 4,
-                Some(Fnc1::Industry(_)) => 12,
-                None => 0,
-            };
+            + model2::header_bits(self.fnc1, structured_append);
 
         Ok((numeric_character_capacity(capacity_bits, overhead_bits), capacity_bits))
     }
@@ -2026,6 +2019,7 @@ impl RmqrEncoder {
     /// Encodes explicit segments without changing their boundaries.
     ///
     /// The segments are written as given, so keep a Kanji segment after an explicit Shift JIS ECI segment unless the symbol has no ECI segment at all.
+    /// With FNC1 set, a percent sign in an Alphanumeric segment is literal data and is written doubled, so put a GS separator (`0x1D`) in a Byte segment.
     pub fn encode_segments(&self, segments: &[Segment]) -> Result<Symbol, EncodeError> {
         let segments = normalize_fnc1_segments(segments, self.fnc1.is_some())?;
 
@@ -2046,13 +2040,8 @@ impl RmqrEncoder {
 
         for version in versions {
             let capacity_bits = rmqr::data_codewords(version, self.error_correction) * 8;
-            let overhead_bits = 3
-                + usize::from(rmqr::cci(version)[0])
-                + match self.fnc1 {
-                    Some(Fnc1::Gs1) => 3,
-                    Some(Fnc1::Industry(_)) => 11,
-                    None => 0,
-                };
+            let overhead_bits =
+                3 + usize::from(rmqr::cci(version)[0]) + rmqr::header_bits(self.fnc1);
             let capacity = numeric_character_capacity(capacity_bits, overhead_bits);
 
             if result.is_none_or(|(best, _)| capacity > best) {
@@ -2247,11 +2236,12 @@ impl MicroEncoder {
         }
 
         let mut last_error = None;
+        let mut unsupported_error = None;
 
         // Unsupported modes and error correction levels eliminate only the current candidate version.
         for version in micro_versions(self.versions.clone()) {
             if micro::input_capacity_upper_bound(version, self.error_correction).is_none() {
-                last_error = Some(EncodeError::UnsupportedErrorCorrection {
+                unsupported_error = Some(EncodeError::UnsupportedErrorCorrection {
                     version:          SymbolVersion::Micro(version),
                     error_correction: self.error_correction.into(),
                 });
@@ -2275,7 +2265,8 @@ impl MicroEncoder {
             }
         }
 
-        Err(last_error.unwrap_or(EncodeError::InvalidVersionRange))
+        // The reason why a supported version rejects the data is more useful than a version without the error correction level.
+        Err(last_error.or(unsupported_error).unwrap_or(EncodeError::InvalidVersionRange))
     }
 }
 
@@ -2415,7 +2406,7 @@ where
         for (previous, state) in previous_layer.iter().enumerate() {
             for value in range.start().value()..=range.end().value() {
                 let version = QrVersion(value);
-                let size = usize::from(version.value()) * 4 + 17;
+                let size = version.size();
 
                 for (end, eci_in_force) in
                     part_ends(state.end, state.eci_in_force, version).into_iter().flatten()

@@ -6,7 +6,7 @@ use std::io;
 use crate::{SymbolErrorCorrection, SymbolVersion};
 
 /// Errors returned while encoding a QR Code symbol.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum EncodeError {
     /// The encoded bit stream exceeds the selected symbol capacity.

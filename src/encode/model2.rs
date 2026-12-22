@@ -276,7 +276,7 @@ struct Matrix {
 
 impl Matrix {
     fn new(version: QrVersion, error_correction: QrErrorCorrection) -> Self {
-        let size = usize::from(version.value()) * 4 + 17;
+        let size = version.size();
 
         let mut result = Self {
             version,
@@ -583,7 +583,7 @@ fn alignment_positions(version: QrVersion) -> Vec<usize> {
     }
 
     let count = usize::from(version.value()) / 7 + 2;
-    let size = usize::from(version.value()) * 4 + 17;
+    let size = version.size();
 
     // Version 32 is the only alignment layout that cannot use the general spacing formula.
     let step = if version.value() == 32 {

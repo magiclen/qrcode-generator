@@ -1,4 +1,4 @@
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::fmt;
 #[cfg(feature = "std")]
 use std::{
@@ -79,7 +79,12 @@ impl<'a> Renderer<'a> {
     pub fn to_luma8(self) -> Result<Vec<u8>, RenderError> {
         let layout = self.layout()?;
         let length = self.width.checked_mul(self.height).ok_or(RenderError::ImageSizeTooLarge)?;
-        let mut image = vec![255; length];
+        let mut image = Vec::new();
+
+        // The dimensions come from the caller, so a size that memory cannot hold is an error instead of an abort.
+        image.try_reserve_exact(length).map_err(|_| RenderError::ImageSizeTooLarge)?;
+        image.resize(length, 255);
+
         let symbol_width = self.symbol.width();
         let modules = self.symbol.modules();
 

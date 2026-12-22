@@ -411,11 +411,7 @@ fn total_bits(
     fnc1: Option<Fnc1>,
 ) -> Result<usize, EncodeError> {
     let cci = version_info(version).cci;
-    let mut result: usize = match fnc1 {
-        Some(Fnc1::Gs1) => 3,
-        Some(Fnc1::Industry(_)) => 11,
-        None => 0,
-    };
+    let mut result = header_bits(fnc1);
 
     for segment in segments {
         let count_bits = cci_bits(cci, segment.mode);
@@ -436,6 +432,16 @@ fn total_bits(
     }
 
     Ok(result)
+}
+
+// Returns the bits of the FNC1 header that precedes the data segments.
+#[inline]
+pub(crate) const fn header_bits(fnc1: Option<Fnc1>) -> usize {
+    match fnc1 {
+        Some(Fnc1::Gs1) => 3,
+        Some(Fnc1::Industry(_)) => 11,
+        None => 0,
+    }
 }
 
 #[inline]
@@ -485,7 +491,8 @@ fn final_message(
 
     debug_assert_eq!(offset, data.len());
 
-    let mut codewords = Vec::with_capacity(info.total_codewords as usize);
+    // One more byte leaves room for the remainder bits.
+    let mut codewords = Vec::with_capacity(info.total_codewords as usize + 1);
     let maximum_data = blocks.iter().map(|(data, _)| data.len()).max().unwrap_or(0);
 
     for column in 0..maximum_data {
@@ -508,11 +515,7 @@ fn final_message(
 
     debug_assert_eq!(codewords.len(), info.total_codewords as usize);
 
-    let mut result = BitBuffer::with_capacity(codewords.len() * 8 + info.remainder_bits as usize);
-
-    for byte in codewords {
-        result.append(u32::from(byte), 8);
-    }
+    let mut result = BitBuffer::from_bytes(codewords);
 
     result.append(0, info.remainder_bits);
     result
