@@ -184,6 +184,8 @@ fn push_entry(queue: &mut VecDeque<QueueEntry>, entry: QueueEntry) {
 pub(crate) struct TextTables<'a> {
     text:         &'a str,
     fnc1:         bool,
+    // Whether any character has no Table 6 byte or fits Kanji mode, so that an ECI header could shorten the plan.
+    eci_may_help: bool,
     offsets:      Vec<usize>,
     // Whether a character has a Table 6 byte for the default and ECI 000003 interpretations.
     latin1_ok:    Vec<bool>,
@@ -266,9 +268,14 @@ impl<'a> TextTables<'a> {
             }
         }
 
+        let eci_may_help = latin1_ok.contains(&false);
+        #[cfg(feature = "kanji")]
+        let eci_may_help = eci_may_help || kanji_ok.contains(&true);
+
         Self {
             text,
             fnc1,
+            eci_may_help,
             offsets,
             latin1_ok,
             #[cfg(feature = "kanji")]
@@ -413,6 +420,12 @@ fn text_steps(
     start: Start,
 ) -> Vec<[Option<TextStep>; Interpretation::COUNT]> {
     let length = tables.offsets.len() - 1;
+
+    // Without such a character, the default interpretation holds the whole text and an ECI header only adds bits.
+    let start = match start {
+        Start::Free | Start::Default if !tables.eci_may_help => Start::DefaultEciFree,
+        _ => start,
+    };
 
     // Each position keeps the shortest path for every interpretation that can be in force there.
     let mut best = vec![[None; Interpretation::COUNT]; length + 1];
