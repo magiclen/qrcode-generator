@@ -10,90 +10,18 @@ use super::{
 use crate::EncodeError;
 
 pub(crate) fn optimize(data: &[u8], version: MicroVersion) -> Result<Vec<Segment>, EncodeError> {
-    #[derive(Clone, Copy)]
-    struct Step {
-        bits:     usize,
-        segments: usize,
-        previous: usize,
-        mode:     Mode,
-    }
+    let plan = plan(data.len(), version, |index, mode| match mode {
+        Mode::Numeric => data[index].is_ascii_digit(),
+        Mode::Alphanumeric => alphanumeric_value(data[index]).is_some(),
+        Mode::Byte => true,
+        Mode::Kanji | Mode::Eci => false,
+    })
+    .map_err(|byte_offset| EncodeError::TextNotRepresentable {
+        byte_offset,
+        family: "Micro QR Code",
+    })?;
 
-    // Each offset stores the shortest segmentation using only modes available to this Micro version.
-    let mut best = vec![None; data.len() + 1];
-
-    best[0] = Some(Step {
-        bits: 0, segments: 0, previous: 0, mode: Mode::Numeric
-    });
-
-    for start in 0..data.len() {
-        let Some(prefix) = best[start] else {
-            continue;
-        };
-
-        for &mode in available_modes(version) {
-            let Some((indicator_bits, cci_bits)) = mode_parameters(version, mode) else {
-                continue;
-            };
-
-            let maximum = ((1usize << cci_bits) - 1).min(data.len() - start);
-
-            for count in 1..=maximum {
-                let slice = &data[start..start + count];
-                let payload_bits = match mode {
-                    Mode::Numeric if slice.iter().all(u8::is_ascii_digit) => {
-                        count / 3 * 10 + [0, 4, 7][count % 3]
-                    },
-                    Mode::Alphanumeric
-                        if slice.iter().all(|byte| alphanumeric_value(*byte).is_some()) =>
-                    {
-                        count / 2 * 11 + count % 2 * 6
-                    },
-                    Mode::Byte => count * 8,
-                    _ => break,
-                };
-
-                let candidate = Step {
-                    bits: prefix.bits + indicator_bits as usize + cci_bits as usize + payload_bits,
-                    segments: prefix.segments + 1,
-                    previous: start,
-                    mode,
-                };
-
-                let slot = &mut best[start + count];
-
-                if slot.is_none_or(|current| {
-                    (
-                        candidate.bits,
-                        candidate.segments,
-                        mode_rank(candidate.mode),
-                        candidate.previous,
-                    ) < (current.bits, current.segments, mode_rank(current.mode), current.previous)
-                }) {
-                    *slot = Some(candidate);
-                }
-            }
-        }
-    }
-
-    if let Some(position) = best.iter().position(Option::is_none) {
-        return Err(EncodeError::TextNotRepresentable {
-            byte_offset: position - 1,
-            family:      "Micro QR Code",
-        });
-    }
-
-    let mut position = data.len();
-    let mut ranges = Vec::new();
-
-    while position != 0 {
-        let step = best[position].expect("every byte position stays reachable");
-        ranges.push((step.previous, position, step.mode));
-        position = step.previous;
-    }
-
-    ranges.reverse();
-
-    ranges
+    plan.ranges
         .into_iter()
         .map(|(start, end, mode)| match mode {
             Mode::Numeric => Segment::numeric(
@@ -109,10 +37,11 @@ pub(crate) fn optimize(data: &[u8], version: MicroVersion) -> Result<Vec<Segment
 }
 
 pub(crate) struct Text<'a> {
-    text:    &'a str,
-    offsets: Vec<usize>,
+    text:       &'a str,
+    offsets:    Vec<usize>,
+    characters: Vec<char>,
     #[cfg(feature = "kanji")]
-    kanji:   Vec<bool>,
+    kanji:      Vec<bool>,
 }
 
 impl<'a> Text<'a> {
@@ -123,6 +52,7 @@ impl<'a> Text<'a> {
         capacity_bits: usize,
     ) -> Result<Self, EncodeError> {
         let mut offsets = Vec::with_capacity(text.len().min(capacity) + 1);
+        let mut characters = Vec::with_capacity(text.len().min(capacity));
         #[cfg(feature = "kanji")]
         let mut kanji = Vec::with_capacity(text.len().min(capacity));
         // Micro QR Code has no ECI, so a symbol without Kanji mode needs Table 6 bytes and one with Kanji mode also avoids the lead bytes E0 to EB.
@@ -166,6 +96,7 @@ impl<'a> Text<'a> {
             super::ensure_input_length(offsets.len() + 1, capacity, capacity_bits, 1)?;
 
             offsets.push(offset);
+            characters.push(character);
             #[cfg(feature = "kanji")]
             kanji.push(is_kanji);
         }
@@ -175,6 +106,7 @@ impl<'a> Text<'a> {
         Ok(Self {
             text,
             offsets,
+            characters,
             #[cfg(feature = "kanji")]
             kanji,
         })
@@ -233,16 +165,14 @@ pub(crate) fn optimize_text(
         plan
     };
 
-    let TextPlan {
-        ranges, ..
-    } = plan.map_err(|byte_offset| EncodeError::TextNotRepresentable {
-        byte_offset,
-        family: "Micro QR Code",
-    })?;
     let text = input.text;
     let offsets = &input.offsets;
+    let plan = plan.map_err(|index| EncodeError::TextNotRepresentable {
+        byte_offset: offsets[index],
+        family:      "Micro QR Code",
+    })?;
 
-    ranges
+    plan.ranges
         .into_iter()
         .map(|(start, end, mode)| {
             let slice = &text[offsets[start]..offsets[end]];
@@ -262,8 +192,29 @@ pub(crate) fn optimize_text(
         .collect()
 }
 
-// The shortest segmentation of a text, as character ranges with their modes.
-struct TextPlan {
+// Plans a text without Kanji mode, or with Kanji mode when `legacy` is set.
+fn plan_text(input: &Text<'_>, version: MicroVersion, legacy: bool) -> Result<Plan, usize> {
+    plan(input.characters.len(), version, |index, mode| {
+        let character = input.characters[index];
+
+        match mode {
+            Mode::Numeric => character.is_ascii_digit(),
+            Mode::Alphanumeric => {
+                character.is_ascii() && alphanumeric_value(character as u8).is_some()
+            },
+            Mode::Byte if legacy => is_legacy_byte_character(character),
+            Mode::Byte => is_latin1_character(character),
+            #[cfg(feature = "kanji")]
+            Mode::Kanji => legacy && input.kanji[index],
+            #[cfg(not(feature = "kanji"))]
+            Mode::Kanji => false,
+            Mode::Eci => false,
+        }
+    })
+}
+
+// The shortest segmentation of an input, as ranges of bytes or characters with their modes.
+struct Plan {
     // Only the Kanji feature compares two plans by these fields.
     #[cfg_attr(not(feature = "kanji"), allow(dead_code))]
     bits:     usize,
@@ -272,9 +223,14 @@ struct TextPlan {
     ranges:   Vec<(usize, usize, Mode)>,
 }
 
-// Finds the shortest segmentation without Kanji mode, or with Kanji mode when `legacy` is set.
-// The error is the byte offset of the first character the plan cannot reach.
-fn plan_text(input: &Text<'_>, version: MicroVersion, legacy: bool) -> Result<TextPlan, usize> {
+// Finds the shortest segmentation of `length` bytes or characters using only modes available to this Micro version.
+// `supports` reports whether a mode can hold the byte or character at an index.
+// The error is the index of the first byte or character the plan cannot reach.
+fn plan<F: Fn(usize, Mode) -> bool>(
+    length: usize,
+    version: MicroVersion,
+    supports: F,
+) -> Result<Plan, usize> {
     #[derive(Clone, Copy)]
     struct Step {
         bits:     usize,
@@ -283,14 +239,6 @@ fn plan_text(input: &Text<'_>, version: MicroVersion, legacy: bool) -> Result<Te
         mode:     Mode,
     }
 
-    let text = input.text;
-    let offsets = &input.offsets;
-    let length = offsets.len() - 1;
-
-    #[cfg(feature = "kanji")]
-    let kanji = &input.kanji;
-
-    // Scalar boundaries keep multibyte UTF-8 characters intact while evaluating Kanji mode.
     let mut best = vec![None; length + 1];
 
     best[0] = Some(Step {
@@ -303,51 +251,33 @@ fn plan_text(input: &Text<'_>, version: MicroVersion, legacy: bool) -> Result<Te
         };
 
         for mode in [Mode::Numeric, Mode::Alphanumeric, Mode::Byte, Mode::Kanji] {
-            let Some((indicator, cci)) = mode_parameters(version, mode) else {
+            let Some((indicator_bits, cci_bits)) = mode_parameters(version, mode) else {
                 continue;
             };
 
-            let maximum = (1usize << cci) - 1;
+            let maximum = ((1usize << cci_bits) - 1).min(length - start);
 
-            for end in start + 1..=length.min(start + maximum) {
-                let slice = &text[offsets[start]..offsets[end]];
+            for count in 1..=maximum {
+                if !supports(start + count - 1, mode) {
+                    break;
+                }
 
-                let payload = match mode {
-                    Mode::Numeric if slice.bytes().all(|byte| byte.is_ascii_digit()) => {
-                        let count = end - start;
-                        count / 3 * 10 + [0, 4, 7][count % 3]
-                    },
-                    Mode::Alphanumeric
-                        if slice.is_ascii()
-                            && slice.bytes().all(|byte| alphanumeric_value(byte).is_some()) =>
-                    {
-                        let count = end - start;
-                        count / 2 * 11 + count % 2 * 6
-                    },
-                    Mode::Byte
-                        if slice.chars().all(|character| {
-                            if legacy {
-                                is_legacy_byte_character(character)
-                            } else {
-                                is_latin1_character(character)
-                            }
-                        }) =>
-                    {
-                        (end - start) * 8
-                    },
-                    #[cfg(feature = "kanji")]
-                    Mode::Kanji if legacy && kanji[end - 1] => (end - start) * 13,
-                    _ => break,
+                let payload_bits = match mode {
+                    Mode::Numeric => count / 3 * 10 + [0, 4, 7][count % 3],
+                    Mode::Alphanumeric => count / 2 * 11 + count % 2 * 6,
+                    Mode::Byte => count * 8,
+                    Mode::Kanji => count * 13,
+                    Mode::Eci => unreachable!(),
                 };
 
                 let candidate = Step {
-                    bits: prefix.bits + indicator as usize + cci as usize + payload,
+                    bits: prefix.bits + indicator_bits as usize + cci_bits as usize + payload_bits,
                     segments: prefix.segments + 1,
                     previous: start,
                     mode,
                 };
 
-                let slot = &mut best[end];
+                let slot = &mut best[start + count];
 
                 if slot.is_none_or(|current| {
                     (
@@ -364,25 +294,25 @@ fn plan_text(input: &Text<'_>, version: MicroVersion, legacy: bool) -> Result<Te
     }
 
     if let Some(position) = best.iter().position(Option::is_none) {
-        return Err(offsets[position - 1]);
+        return Err(position - 1);
     }
 
+    let last = best[length].expect("every position is reachable");
     let mut position = length;
     let mut ranges = Vec::new();
 
     while position != 0 {
-        let step = best[position].expect("every text position is reachable");
+        let step = best[position].expect("every position is reachable");
+
         ranges.push((step.previous, position, step.mode));
         position = step.previous;
     }
 
     ranges.reverse();
 
-    let step = best[length].expect("every text position is reachable");
-
-    Ok(TextPlan {
-        bits: step.bits,
-        segments: step.segments,
+    Ok(Plan {
+        bits: last.bits,
+        segments: last.segments,
         ranges,
     })
 }
@@ -542,15 +472,6 @@ fn total_bits(
         )?;
     }
     Ok(result)
-}
-
-#[inline]
-const fn available_modes(version: MicroVersion) -> &'static [Mode] {
-    match version {
-        MicroVersion::M1 => &[Mode::Numeric],
-        MicroVersion::M2 => &[Mode::Numeric, Mode::Alphanumeric],
-        MicroVersion::M3 | MicroVersion::M4 => &[Mode::Numeric, Mode::Alphanumeric, Mode::Byte],
-    }
 }
 
 #[inline]
