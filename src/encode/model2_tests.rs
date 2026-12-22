@@ -14,8 +14,13 @@ fn n3_uses_four_light_modules_and_counts_each_side() {
         // The scaled pattern has 16 N1 points from long runs, but no N3 match.
         ("000000001100111111001100000000", 16),
     ] {
-        let modules: Vec<bool> = line.bytes().map(|byte| byte == b'1').collect();
-        assert_eq!(expected, line_penalty(&modules), "line {line}");
+        let mut modules = Line::default();
+
+        for (index, byte) in line.bytes().enumerate() {
+            modules.insert(index, byte == b'1');
+        }
+
+        assert_eq!(expected, line_penalty(modules, adjacent_pairs(line.len())), "line {line}");
     }
 }
 

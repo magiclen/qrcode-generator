@@ -1,4 +1,5 @@
 use alloc::{vec, vec::Vec};
+use core::ops::{BitAnd, BitXor, Not};
 
 use super::{
     Fnc1, Mode, QrErrorCorrection, QrMask, QrVersion, Segment, StructuredAppendInfo, Symbol,
@@ -90,37 +91,7 @@ pub(crate) fn encode(
 
     matrix.draw_codewords(&all_codewords);
 
-    let mask = if let Some(mask) = requested_mask {
-        mask.value()
-    } else {
-        // Each candidate is scored on a scratch copy, so no mask needs a second pass to be undone.
-        let mut best_mask = 0;
-        let mut best_penalty = i32::MAX;
-        // The column buffer is shared by all mask candidates to avoid one allocation per candidate.
-        let mut column = Vec::with_capacity(matrix.size);
-        let mut scratch = vec![false; matrix.modules.len()];
-
-        for candidate in 0..8 {
-            scratch.copy_from_slice(&matrix.modules);
-            matrix.apply_mask_to(&mut scratch, candidate);
-
-            // Format bits are drawn for every candidate because they are part of the penalty score.
-            let bits = format_bits(matrix.error_correction, candidate);
-
-            each_format_module(matrix.size, bits, |x, y, value| {
-                scratch[y * matrix.size + x] = value;
-            });
-
-            let penalty = matrix.penalty(&scratch, &mut column);
-
-            if penalty < best_penalty {
-                best_mask = candidate;
-                best_penalty = penalty;
-            }
-        }
-
-        best_mask
-    };
+    let mask = requested_mask.map_or_else(|| matrix.select_mask(), QrMask::value);
 
     matrix.apply_mask(mask);
     matrix.draw_format(mask);
@@ -407,70 +378,65 @@ impl Matrix {
     }
 
     fn apply_mask(&mut self, mask: u8) {
-        let mut modules = core::mem::take(&mut self.modules);
+        let [mask_rows, _] = &MASK_LINES[usize::from(mask)];
 
-        self.apply_mask_to(&mut modules, mask);
-        self.modules = modules;
-    }
+        for (y, (modules, function)) in self
+            .modules
+            .chunks_exact_mut(self.size)
+            .zip(self.function.chunks_exact(self.size))
+            .enumerate()
+        {
+            let inverted: [bool; MASK_PERIOD] =
+                core::array::from_fn(|x| mask_rows[y % MASK_PERIOD].get(x));
 
-    fn apply_mask_to(&self, target: &mut [bool], mask: u8) {
-        match mask {
-            0 => self.invert_where(target, |x, y| (x + y) % 2 == 0),
-            1 => self.invert_where(target, |_, y| y % 2 == 0),
-            2 => self.invert_where(target, |x, _| x % 3 == 0),
-            3 => self.invert_where(target, |x, y| (x + y) % 3 == 0),
-            4 => self.invert_where(target, |x, y| (x / 3 + y / 2) % 2 == 0),
-            5 => self.invert_where(target, |x, y| x * y % 2 + x * y % 3 == 0),
-            6 => self.invert_where(target, |x, y| (x * y % 2 + x * y % 3) % 2 == 0),
-            7 => self.invert_where(target, |x, y| ((x + y) % 2 + x * y % 3) % 2 == 0),
-            _ => unreachable!(),
-        }
-    }
-
-    // Monomorphizing the predicate keeps the mask formula selection out of the per-module loop.
-    #[inline]
-    fn invert_where<F: Fn(usize, usize) -> bool>(&self, target: &mut [bool], invert: F) {
-        for y in 0..self.size {
-            let row = y * self.size;
-
-            for x in 0..self.size {
-                let index = row + x;
-
-                if invert(x, y) && !self.function[index] {
-                    target[index] = !target[index];
-                }
-            }
-        }
-    }
-
-    fn penalty(&self, modules: &[bool], column: &mut Vec<bool>) -> i32 {
-        let mut score = 0;
-
-        for y in 0..self.size {
-            score += line_penalty(&modules[y * self.size..][..self.size]);
-        }
-
-        for x in 0..self.size {
-            column.clear();
-            column.extend((0..self.size).map(|y| modules[y * self.size + x]));
-            score += line_penalty(column);
-        }
-
-        for y in 0..self.size - 1 {
-            for x in 0..self.size - 1 {
-                let value = modules[y * self.size + x];
-                if value == modules[y * self.size + x + 1]
-                    && value == modules[(y + 1) * self.size + x]
-                    && value == modules[(y + 1) * self.size + x + 1]
+            for (modules, function) in
+                modules.chunks_mut(MASK_PERIOD).zip(function.chunks(MASK_PERIOD))
+            {
+                for ((module, &function), &inverted) in
+                    modules.iter_mut().zip(function).zip(&inverted)
                 {
-                    score += PENALTY_N2;
+                    *module ^= inverted && !function;
                 }
             }
         }
+    }
 
-        let dark = modules.iter().filter(|&&value| value).count();
+    // Picks the mask with the lowest penalty score; ties keep the lowest mask number.
+    fn select_mask(&self) -> u8 {
+        let (rows, columns) = lines(&self.modules, self.size, |module| module);
+        let (data_rows, data_columns) = lines(&self.function, self.size, |function| !function);
+        let mut masked_rows = rows.clone();
+        let mut masked_columns = columns.clone();
+        let mut best_mask = 0;
+        let mut best_penalty = i32::MAX;
 
-        score + n4_penalty(dark, self.size * self.size)
+        for (mask, [mask_rows, mask_columns]) in (0..).zip(&MASK_LINES) {
+            for index in 0..self.size {
+                masked_rows[index] =
+                    rows[index] ^ (mask_rows[index % MASK_PERIOD] & data_rows[index]);
+                masked_columns[index] =
+                    columns[index] ^ (mask_columns[index % MASK_PERIOD] & data_columns[index]);
+            }
+
+            // Format bits are drawn for every candidate because they are part of the penalty score.
+            each_format_module(
+                self.size,
+                format_bits(self.error_correction, mask),
+                |x, y, value| {
+                    masked_rows[y].set(x, value);
+                    masked_columns[x].set(y, value);
+                },
+            );
+
+            let penalty = penalty(&masked_rows, &masked_columns);
+
+            if penalty < best_penalty {
+                best_mask = mask;
+                best_penalty = penalty;
+            }
+        }
+
+        best_mask
     }
 
     #[inline]
@@ -521,48 +487,199 @@ const fn version_bits(version: QrVersion) -> u32 {
     data << 12 | bch_remainder(data, 0x1F25, 12)
 }
 
-fn line_penalty(values: &[bool]) -> i32 {
-    // The 1:1:3:1:1 finder-like pattern scores on each side with a light area of four modules, following Table 11 rather than the "more than four" wording of Note 3.
-    // Only the fixed module pattern is matched; scaled patterns are not counted.
-    // The rolling window carries four virtual light modules on each end, standing in for the quiet zone.
-    const LEFT_LIGHT_PATTERN: u16 = 0b00001011101;
-    const RIGHT_LIGHT_PATTERN: u16 = 0b10111010000;
+// The virtual light modules before and after each line, standing in for the quiet zone.
+const LINE_MARGIN: usize = 4;
 
-    let mut score = 0;
-    let mut run = 1;
-    let mut window = 0u16;
+// One row or column of modules as a bit set, so that a penalty rule compares a whole line at once.
+// The module at `index` is bit `index + LINE_MARGIN`, which leaves room for the largest symbol with both margins.
+#[derive(Clone, Copy, Default)]
+struct Line([u64; 3]);
 
-    // The N1 run scoring and the N3 window scan share one pass over the line.
-    for index in 0..values.len() + 4 {
-        let bit = index < values.len() && values[index];
+impl Line {
+    #[inline]
+    const fn get(self, index: usize) -> bool {
+        let bit = index + LINE_MARGIN;
 
-        if index >= 1 && index < values.len() {
-            if values[index] == values[index - 1] {
-                run += 1;
-                if run == 5 {
-                    score += PENALTY_N1;
-                } else if run > 5 {
-                    score += 1;
-                }
-            } else {
-                run = 1;
+        self.0[bit / 64] >> (bit % 64) & 1 != 0
+    }
+
+    // Adds a module to a line that is still light at the index.
+    #[inline]
+    const fn insert(&mut self, index: usize, module: bool) {
+        let bit = index + LINE_MARGIN;
+
+        self.0[bit / 64] |= (module as u64) << (bit % 64);
+    }
+
+    #[inline]
+    const fn set(&mut self, index: usize, module: bool) {
+        let bit = index + LINE_MARGIN;
+
+        self.0[bit / 64] &= !(1 << (bit % 64));
+        self.insert(index, module);
+    }
+
+    // Moves every bit down, so each position reads the module `count` places after it.
+    #[inline]
+    const fn after(self, count: u32) -> Self {
+        let [low, middle, high] = self.0;
+
+        Self([
+            low >> count | middle << (64 - count),
+            middle >> count | high << (64 - count),
+            high >> count,
+        ])
+    }
+
+    #[inline]
+    fn count(self) -> i32 {
+        self.0.iter().map(|word| word.count_ones() as i32).sum()
+    }
+}
+
+impl BitAnd for Line {
+    type Output = Self;
+
+    #[inline]
+    fn bitand(self, other: Self) -> Self {
+        Self(core::array::from_fn(|index| self.0[index] & other.0[index]))
+    }
+}
+
+impl BitXor for Line {
+    type Output = Self;
+
+    #[inline]
+    fn bitxor(self, other: Self) -> Self {
+        Self(core::array::from_fn(|index| self.0[index] ^ other.0[index]))
+    }
+}
+
+impl Not for Line {
+    type Output = Self;
+
+    #[inline]
+    fn not(self) -> Self {
+        Self(self.0.map(|word| !word))
+    }
+}
+
+// Every mask formula repeats after this many modules in both directions.
+const MASK_PERIOD: usize = 12;
+
+// The modules that each mask inverts, as one period of rows and one period of columns.
+static MASK_LINES: [[[Line; MASK_PERIOD]; 2]; 8] = {
+    let mut result = [[[Line([0; 3]); MASK_PERIOD]; 2]; 8];
+    let mut mask = 0;
+
+    while mask < 8 {
+        let mut line = 0;
+
+        while line < MASK_PERIOD {
+            let mut index = 0;
+
+            while index < 192 - LINE_MARGIN {
+                result[mask][0][line].insert(index, mask_inverts(mask, index, line));
+                result[mask][1][line].insert(index, mask_inverts(mask, line, index));
+                index += 1;
             }
+
+            line += 1;
         }
 
-        window = (window << 1 | u16::from(bit)) & 0x7FF;
+        mask += 1;
+    }
 
-        // The first full window ends at index 6 because of the four virtual leading light modules.
-        if index >= 6 {
-            if window == LEFT_LIGHT_PATTERN {
-                score += PENALTY_N3;
-            }
+    result
+};
 
-            if window == RIGHT_LIGHT_PATTERN {
-                score += PENALTY_N3;
-            }
+const fn mask_inverts(mask: usize, x: usize, y: usize) -> bool {
+    match mask {
+        0 => (x + y).is_multiple_of(2),
+        1 => y.is_multiple_of(2),
+        2 => x.is_multiple_of(3),
+        3 => (x + y).is_multiple_of(3),
+        4 => (x / 3 + y / 2).is_multiple_of(2),
+        5 => x * y % 2 + x * y % 3 == 0,
+        6 => (x * y % 2 + x * y % 3).is_multiple_of(2),
+        7 => ((x + y) % 2 + x * y % 3).is_multiple_of(2),
+        _ => unreachable!(),
+    }
+}
+
+// Returns every row and every column of a module grid as bit sets, after mapping each module.
+fn lines<F: Fn(bool) -> bool>(modules: &[bool], size: usize, map: F) -> (Vec<Line>, Vec<Line>) {
+    let mut rows = vec![Line::default(); size];
+    let mut columns = rows.clone();
+
+    for (y, (modules, row)) in modules.chunks_exact(size).zip(&mut rows).enumerate() {
+        for (x, (&module, column)) in modules.iter().zip(&mut columns).enumerate() {
+            let module = map(module);
+
+            row.insert(x, module);
+            column.insert(y, module);
         }
     }
-    score
+
+    (rows, columns)
+}
+
+// Marks the first module of every adjacent pair inside a line.
+fn adjacent_pairs(size: usize) -> Line {
+    let mut result = Line::default();
+
+    for index in 1..size {
+        result.insert(index - 1, true);
+    }
+
+    result
+}
+
+fn penalty(rows: &[Line], columns: &[Line]) -> i32 {
+    let size = rows.len();
+    let pairs = adjacent_pairs(size);
+
+    let lines: i32 = rows.iter().chain(columns).map(|&line| line_penalty(line, pairs)).sum();
+
+    let blocks: i32 = rows
+        .windows(2)
+        .map(|rows| {
+            let same = !(rows[0] ^ rows[1]);
+
+            (same & same.after(1) & !(rows[0] ^ rows[0].after(1)) & pairs).count()
+        })
+        .sum();
+
+    let dark: i32 = rows.iter().map(|row| row.count()).sum();
+
+    lines + blocks * PENALTY_N2 + n4_penalty(dark as usize, size * size)
+}
+
+// Scores the N1 runs and the N3 patterns of one line, where `pairs` comes from `adjacent_pairs`.
+fn line_penalty(line: Line, pairs: Line) -> i32 {
+    // A run of `n` modules, with `n` at least five, holds `n - 4` positions that start five equal modules.
+    let equal = !(line ^ line.after(1)) & pairs;
+    let equal = equal & equal.after(1);
+    let fives = equal & equal.after(2);
+    let runs = fives & !fives.after(1);
+
+    // The 1:1:3:1:1 finder-like pattern scores on each side with a light area of four modules, following Table 11 rather than the "more than four" wording of Note 3.
+    // Only the fixed module pattern is matched; scaled patterns are not counted.
+    let light = !line;
+    let finders = line
+        & light.after(1)
+        & line.after(2)
+        & line.after(3)
+        & line.after(4)
+        & light.after(5)
+        & line.after(6);
+    let light = light & light.after(1);
+    let light = light & light.after(2);
+
+    fives.count()
+        + runs.count() * (PENALTY_N1 - 1)
+        + (finders & light.after(7)).count() * PENALTY_N3
+        + (finders.after(4) & light).count() * PENALTY_N3
 }
 
 // The 45% and 55% dark ratios stay in the zero-penalty band, matching an inclusive reading of NOTE 4.
