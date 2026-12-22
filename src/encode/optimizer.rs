@@ -79,11 +79,6 @@ impl Interpretation {
     const ALL: [Self; 5] = [Self::Default, Self::Legacy, Self::Latin1, Self::Utf8, Self::ShiftJis];
     #[cfg(not(feature = "kanji"))]
     const ALL: [Self; 3] = [Self::Default, Self::Latin1, Self::Utf8];
-    // Interpretations whose byte segments hold one Table 6 byte per character.
-    #[cfg(feature = "kanji")]
-    const CHARACTER_BYTES: [Self; 3] = [Self::Default, Self::Legacy, Self::Latin1];
-    #[cfg(not(feature = "kanji"))]
-    const CHARACTER_BYTES: [Self; 2] = [Self::Default, Self::Latin1];
     const COUNT: usize = Self::ALL.len();
 
     #[inline]
@@ -178,6 +173,20 @@ fn push_entry(queue: &mut VecDeque<QueueEntry>, entry: QueueEntry) {
     }
 
     queue.push_back(entry);
+}
+
+// Drops the starts whose segment would exceed the character count limit at `coordinate`, and returns the cheapest start left.
+#[inline]
+fn cheapest_start(
+    queue: &mut VecDeque<QueueEntry>,
+    maximum: usize,
+    coordinate: usize,
+) -> Option<QueueEntry> {
+    while queue.front().is_some_and(|entry| entry.coordinate + maximum < coordinate) {
+        queue.pop_front();
+    }
+
+    queue.front().copied()
 }
 
 // Per-character tables of one text, shared by the plans for every profile and by their reconstruction.
@@ -427,6 +436,14 @@ fn text_steps(
         _ => start,
     };
 
+    // A plan without ECI headers never leaves its first interpretation.
+    let interpretations: &[Interpretation] = match start {
+        Start::DefaultEciFree => &[Interpretation::Default],
+        #[cfg(feature = "kanji")]
+        Start::Legacy => &[Interpretation::Legacy],
+        _ => &Interpretation::ALL,
+    };
+
     // Each position keeps the shortest path for every interpretation that can be in force there.
     let mut best = vec![[None; Interpretation::COUNT]; length + 1];
 
@@ -513,81 +530,25 @@ fn text_steps(
 
     for position in 0..=length {
         if position >= 1 {
-            // Byte edges targeting Default, Legacy and Latin1 measure the segment in characters.
-            for target in Interpretation::CHARACTER_BYTES {
-                let queue = &mut byte_queues[target.index()];
+            for &target in interpretations {
+                // A byte segment is measured in the bytes of its interpretation.
+                let coordinate = match target {
+                    Interpretation::Utf8 => tables.offsets[position],
+                    #[cfg(feature = "kanji")]
+                    Interpretation::ShiftJis => tables.sjis_prefix[position],
+                    _ => position,
+                };
 
-                while queue.front().is_some_and(|entry| entry.coordinate + byte_window < position) {
-                    queue.pop_front();
-                }
-
-                if let Some(entry) = queue.front().copied() {
+                if let Some(entry) =
+                    cheapest_start(&mut byte_queues[target.index()], byte_window, coordinate)
+                {
                     let switched = entry.active != target;
 
                     update_text(
                         &mut best[position][target.index()],
-                        entry.step,
-                        entry.start,
-                        entry.active,
+                        entry,
                         Mode::Byte,
                         target,
-                        switched,
-                        usize::from(switched) * eci_bits
-                            + byte_overhead
-                            + (position - entry.coordinate) * 8,
-                    );
-                }
-            }
-
-            // Byte edges targeting Utf8 measure the segment in UTF-8 bytes.
-            {
-                let coordinate = tables.offsets[position];
-                let queue = &mut byte_queues[Interpretation::Utf8.index()];
-
-                while queue.front().is_some_and(|entry| entry.coordinate + byte_window < coordinate)
-                {
-                    queue.pop_front();
-                }
-
-                if let Some(entry) = queue.front().copied() {
-                    let switched = entry.active != Interpretation::Utf8;
-
-                    update_text(
-                        &mut best[position][Interpretation::Utf8.index()],
-                        entry.step,
-                        entry.start,
-                        entry.active,
-                        Mode::Byte,
-                        Interpretation::Utf8,
-                        switched,
-                        usize::from(switched) * eci_bits
-                            + byte_overhead
-                            + (coordinate - entry.coordinate) * 8,
-                    );
-                }
-            }
-
-            // Byte edges targeting ShiftJis measure the segment in Shift JIS bytes.
-            #[cfg(feature = "kanji")]
-            {
-                let coordinate = tables.sjis_prefix[position];
-                let queue = &mut byte_queues[Interpretation::ShiftJis.index()];
-
-                while queue.front().is_some_and(|entry| entry.coordinate + byte_window < coordinate)
-                {
-                    queue.pop_front();
-                }
-
-                if let Some(entry) = queue.front().copied() {
-                    let switched = entry.active != Interpretation::ShiftJis;
-
-                    update_text(
-                        &mut best[position][Interpretation::ShiftJis.index()],
-                        entry.step,
-                        entry.start,
-                        entry.active,
-                        Mode::Byte,
-                        Interpretation::ShiftJis,
                         switched,
                         usize::from(switched) * eci_bits
                             + byte_overhead
@@ -597,19 +558,12 @@ fn text_steps(
             }
 
             // Numeric and alphanumeric segments never change the interpretation in force.
-            for state in Interpretation::ALL {
+            for &state in interpretations {
                 for queue in &mut numeric_queues[state.index()] {
-                    while queue.front().is_some_and(|entry| entry.start + numeric_window < position)
-                    {
-                        queue.pop_front();
-                    }
-
-                    if let Some(entry) = queue.front().copied() {
+                    if let Some(entry) = cheapest_start(queue, numeric_window, position) {
                         update_text(
                             &mut best[position][state.index()],
-                            entry.step,
-                            entry.start,
-                            state,
+                            entry,
                             Mode::Numeric,
                             state,
                             false,
@@ -621,19 +575,10 @@ fn text_steps(
                 let encoded = tables.alnum_prefix[position];
 
                 for queue in &mut alnum_queues[state.index()] {
-                    while queue
-                        .front()
-                        .is_some_and(|entry| entry.coordinate + alnum_window < encoded)
-                    {
-                        queue.pop_front();
-                    }
-
-                    if let Some(entry) = queue.front().copied() {
+                    if let Some(entry) = cheapest_start(queue, alnum_window, encoded) {
                         update_text(
                             &mut best[position][state.index()],
-                            entry.step,
-                            entry.start,
-                            state,
+                            entry,
                             Mode::Alphanumeric,
                             state,
                             false,
@@ -643,45 +588,19 @@ fn text_steps(
                 }
             }
 
+            // Kanji edges need no ECI header in a symbol without any, and must declare Shift JIS first in every other symbol.
             #[cfg(feature = "kanji")]
+            for (queue, target) in
+                kanji_queues.iter_mut().zip([Interpretation::Legacy, Interpretation::ShiftJis])
             {
-                // Kanji edges in a symbol without ECI headers need no ECI header.
-                let queue = &mut kanji_queues[0];
-
-                while queue.front().is_some_and(|entry| entry.start + kanji_window < position) {
-                    queue.pop_front();
-                }
-
-                if let Some(entry) = queue.front().copied() {
-                    update_text(
-                        &mut best[position][Interpretation::Legacy.index()],
-                        entry.step,
-                        entry.start,
-                        entry.active,
-                        Mode::Kanji,
-                        Interpretation::Legacy,
-                        false,
-                        kanji_overhead + (position - entry.start) * 13,
-                    );
-                }
-
-                // Kanji edges after any explicit ECI must declare Shift JIS first.
-                let queue = &mut kanji_queues[1];
-
-                while queue.front().is_some_and(|entry| entry.start + kanji_window < position) {
-                    queue.pop_front();
-                }
-
-                if let Some(entry) = queue.front().copied() {
-                    let switched = entry.active != Interpretation::ShiftJis;
+                if let Some(entry) = cheapest_start(queue, kanji_window, position) {
+                    let switched = entry.active != target;
 
                     update_text(
-                        &mut best[position][Interpretation::ShiftJis.index()],
-                        entry.step,
-                        entry.start,
-                        entry.active,
+                        &mut best[position][target.index()],
+                        entry,
                         Mode::Kanji,
-                        Interpretation::ShiftJis,
+                        target,
                         switched,
                         usize::from(switched) * eci_bits
                             + kanji_overhead
@@ -710,7 +629,7 @@ fn text_steps(
 
         let default_bits = best[position][Interpretation::Default.index()].map(|step| step.bits);
 
-        for state in Interpretation::ALL {
+        for &state in interpretations {
             let Some(step) = best[position][state.index()] else {
                 continue;
             };
@@ -1165,23 +1084,20 @@ fn update_byte(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_text(
     slot: &mut Option<TextStep>,
-    prefix: TextStep,
-    previous_position: usize,
-    previous_interpretation: Interpretation,
+    start: QueueEntry,
     mode: Mode,
     interpretation: Interpretation,
     switched: bool,
     edge_bits: usize,
 ) {
     let candidate = TextStep {
-        bits: prefix.bits + edge_bits,
-        switches: prefix.switches + usize::from(switched),
-        segments: prefix.segments + 1 + usize::from(switched),
-        previous_position,
-        previous_interpretation,
+        bits: start.step.bits + edge_bits,
+        switches: start.step.switches + usize::from(switched),
+        segments: start.step.segments + 1 + usize::from(switched),
+        previous_position: start.start,
+        previous_interpretation: start.active,
         mode,
         interpretation,
         switched,
