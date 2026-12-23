@@ -274,6 +274,19 @@ fn structured_append_kanji_parts_round_trip() {
     );
 }
 
+// The parity byte matches the ISO/IEC 18004 8.3 example, where Kanji characters count as their two Shift JIS bytes.
+#[cfg(feature = "kanji")]
+#[test]
+fn structured_append_parity_matches_the_iso_example() {
+    let symbols = Encoder::new(ErrorCorrection::Medium)
+        .encode_structured_append_text(&["0123", "4567", "89日本"])
+        .unwrap();
+
+    for symbol in symbols {
+        assert_eq!(0x85, symbol.structured_append().unwrap().parity());
+    }
+}
+
 // Parts before the first character that needs an ECI carry no ECI header.
 #[test]
 fn structured_append_text_declares_eci_only_after_it_is_needed() {

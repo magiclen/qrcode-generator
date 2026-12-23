@@ -377,22 +377,26 @@ fn reference_text_bits(text: &str, profile: Profile, fnc1: bool, initial: Start)
 fn verify_text(text: &str, profile: Profile, fnc1: bool, start: Start) {
     let expected = reference_text_bits(text, profile, fnc1, start);
 
-    let costs = super::text_costs(text, profile, fnc1, start);
+    let tables = super::TextTables::new(text, fnc1);
+    let costs = super::text_costs(&tables, 0..tables.len(), profile, start, usize::MAX);
 
-    assert_eq!((expected < INFINITY).then_some(expected), costs.last().copied().flatten());
+    assert_eq!((expected < INFINITY).then_some(expected), costs.get(tables.len()).copied());
 
     // Every prefix cost of a short input matches the optimum of that prefix on its own; longer inputs would make the quadratic reference too slow.
-    if costs.len() - 1 <= PREFIX_CHECK_LIMIT {
-        for (count, &cost) in costs.iter().enumerate() {
-            let end = text.char_indices().nth(count).map_or(text.len(), |(offset, _)| offset);
-            let prefix = reference_text_bits(&text[..end], profile, fnc1, start);
+    if tables.len() <= PREFIX_CHECK_LIMIT {
+        for count in 0..=tables.len() {
+            let prefix = reference_text_bits(tables.slice(0..count), profile, fnc1, start);
 
-            assert_eq!((prefix < INFINITY).then_some(prefix), cost, "prefix {count} of {text:?}");
+            assert_eq!(
+                (prefix < INFINITY).then_some(prefix),
+                costs.get(count).copied(),
+                "prefix {count} of {text:?}"
+            );
         }
     }
 
     // Starts without ECI headers cannot represent every character.
-    let Ok(plan) = super::text(&super::TextTables::new(text, fnc1), profile, start) else {
+    let Ok(plan) = super::text(&tables, profile, start, usize::MAX) else {
         assert!(expected >= INFINITY, "no plan for {text:?} fnc1={fnc1} start={start:?}");
         return;
     };
@@ -479,22 +483,22 @@ fn reference_bytes_bits(data: &[u8], profile: Profile, fnc1: bool) -> usize {
 }
 
 fn verify_bytes(data: &[u8], profile: Profile, fnc1: bool) {
-    let costs = super::byte_costs(data, profile, fnc1);
+    let costs = super::byte_costs(data, profile, fnc1, usize::MAX);
 
-    assert_eq!(Some(reference_bytes_bits(data, profile, fnc1)), costs.last().copied().flatten());
+    assert_eq!(Some(reference_bytes_bits(data, profile, fnc1)), costs.get(data.len()).copied());
 
     // Every prefix cost of a short input matches the optimum of that prefix on its own; longer inputs would make the quadratic reference too slow.
     if data.len() <= PREFIX_CHECK_LIMIT {
         for (length, &cost) in costs.iter().enumerate() {
             assert_eq!(
-                Some(reference_bytes_bits(&data[..length], profile, fnc1)),
+                reference_bytes_bits(&data[..length], profile, fnc1),
                 cost,
                 "prefix {length} of {data:?}"
             );
         }
     }
 
-    let plan = super::bytes(data, profile, fnc1).expect("bytes always have a plan");
+    let plan = super::bytes(data, profile, fnc1, usize::MAX).expect("bytes always have a plan");
 
     assert_eq!(
         reference_bytes_bits(data, profile, fnc1),

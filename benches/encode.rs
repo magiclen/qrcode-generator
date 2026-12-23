@@ -47,6 +47,14 @@ fn qr_text_structured_append(bencher: &mut Bencher) {
     bencher.iter(|| encoder.encode_text_with_structured_append(black_box(text.as_str())).unwrap());
 }
 
+// Text that mixes scripts makes the partition search compare every interpretation.
+fn qr_text_structured_append_unicode(bencher: &mut Bencher) {
+    let text = "日本語の長い文章 and 繁體中文測試😀, ".repeat(130);
+    let encoder = qr::Encoder::new(qr::ErrorCorrection::Low);
+
+    bencher.iter(|| encoder.encode_text_with_structured_append(black_box(text.as_str())).unwrap());
+}
+
 // Bytes that need more than ten symbols exercise the partition search with many possible split points.
 fn qr_bytes_structured_append_many(bencher: &mut Bencher) {
     let data = b"structured append payload, ".repeat(330);
@@ -56,6 +64,15 @@ fn qr_bytes_structured_append_many(bencher: &mut Bencher) {
     assert!(encoder.encode_bytes_with_structured_append(&data).unwrap().len() > 10);
 
     bencher.iter(|| encoder.encode_bytes_with_structured_append(black_box(&data)).unwrap());
+}
+
+// Caller-selected parts whose last character needs an ECI must not repeat the plan without ECI headers for every version group.
+fn qr_text_structured_append_parts_late_eci(bencher: &mut Bencher) {
+    let part = format!("{}€", "a".repeat(200));
+    let parts = [part.as_str(); 16];
+    let encoder = qr::Encoder::new(qr::ErrorCorrection::Low);
+
+    bencher.iter(|| encoder.encode_structured_append_text(black_box(&parts)).unwrap());
 }
 
 // Micro QR selects a small symbol and a mask by score.
@@ -100,7 +117,9 @@ benchmark_group!(
     qr_bytes_large,
     qr_segments,
     qr_text_structured_append,
+    qr_text_structured_append_unicode,
     qr_bytes_structured_append_many,
+    qr_text_structured_append_parts_late_eci,
     micro_text,
     micro_unicode_rejection,
     auto_unicode_fallback,

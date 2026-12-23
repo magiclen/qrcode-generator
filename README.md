@@ -253,10 +253,10 @@ These two QR Code features serve data-exchange standards rather than plain text.
 ```rust
 use qrcode_generator::qr::{Encoder, ErrorCorrection, Fnc1};
 
-// AI 01 is a GTIN, the 0x1D (GS) byte separates it, then AI 10 is a batch number.
+// AI 01 is a fixed-length GTIN, AI 10 is a variable-length batch number that a 0x1D (GS) byte ends, and AI 21 is a serial number.
 let symbol = Encoder::new(ErrorCorrection::Medium)
     .fnc1(Some(Fnc1::Gs1))
-    .encode_bytes(b"0101234567890128\x1D10ABC")
+    .encode_bytes(b"010123456789012810ABC\x1D2112345")
     .unwrap();
 ```
 

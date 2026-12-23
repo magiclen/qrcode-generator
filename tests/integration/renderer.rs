@@ -203,6 +203,17 @@ fn png_and_image_buffer_match_requested_dimensions() {
     assert_eq!(png, written);
 }
 
+// The 1-bit PNG pixels match the grayscale output, also when the rows do not end on a byte boundary.
+#[cfg(feature = "image")]
+#[test]
+fn png_pixels_match_grayscale_output() {
+    let symbol = symbol();
+    let renderer = Renderer::new_with_dimensions(&symbol, 259, 131);
+    let decoded = image::load_from_memory(&renderer.to_png_vec().unwrap()).unwrap().into_luma8();
+
+    assert_eq!(renderer.to_image_buffer().unwrap(), decoded);
+}
+
 // A PNG writer returns write errors of the final chunk and of the closing flush instead of losing them.
 #[cfg(feature = "image")]
 #[test]

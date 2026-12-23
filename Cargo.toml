@@ -1,13 +1,13 @@
 [package]
 name = "qrcode-generator"
-version = "6.1.2"
+version = "6.1.3"
 authors = ["Magic Len <len@magiclen.org>"]
 edition = "2024"
 rust-version = "1.89"
 repository = "https://github.com/magiclen/qrcode-generator"
 homepage = "https://magiclen.org/qrcode-generator"
 keywords = ["qrcode", "micro-qr", "rmqr", "png", "svg"]
-categories = ["encoding", "multimedia::images"]
+categories = ["encoding", "multimedia::images", "no-std"]
 description = "Generates ISO/IEC 18004 QR Code and Micro QR Code symbols and ISO/IEC 23941 rMQR symbols in pure Rust, then renders them as grayscale, PNG and SVG images."
 license = "MIT"
 include = ["/src/**/*", "!/src/**/*_tests.rs", "/Cargo.toml", "/README.md", "/LICENSE"]

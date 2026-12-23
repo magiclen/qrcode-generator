@@ -393,9 +393,10 @@ pub(crate) fn encode(
     }
 
     // M1 and M3 pad the final four data bits only while calculating the Reed-Solomon remainder.
-    let data_bytes = data_bits.clone().into_padded_bytes();
-    let ecc =
-        reed_solomon::remainder(&data_bytes, &reed_solomon::divisor(capacity_info.ecc_codewords));
+    let ecc = reed_solomon::remainder(
+        data_bits.padded_bytes(),
+        &reed_solomon::divisor(capacity_info.ecc_codewords),
+    );
     let mut final_bits = data_bits;
 
     for byte in ecc {

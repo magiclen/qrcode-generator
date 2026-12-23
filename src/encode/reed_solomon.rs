@@ -45,6 +45,7 @@ const fn build_log() -> [u8; 256] {
     table
 }
 
+// Returns the logarithms of the generator polynomial coefficients, from the highest power down without the leading 1.
 pub(crate) fn divisor(degree: usize) -> Vec<u8> {
     debug_assert!((1..=255).contains(&degree));
 
@@ -65,8 +66,12 @@ pub(crate) fn divisor(degree: usize) -> Vec<u8> {
         root = multiply(root, 2);
     }
 
-    // The logarithm shortcut in `remainder` needs every generator coefficient to be non-zero.
-    debug_assert!(result.iter().all(|&coefficient| coefficient != 0));
+    for coefficient in &mut result {
+        // Only a non-zero coefficient has a logarithm.
+        debug_assert!(*coefficient != 0);
+
+        *coefficient = LOG[usize::from(*coefficient)];
+    }
 
     result
 }
@@ -85,9 +90,8 @@ pub(crate) fn remainder(data: &[u8], divisor: &[u8]) -> Vec<u8> {
         if factor != 0 {
             let factor_log = usize::from(LOG[usize::from(factor)]);
 
-            // Generator polynomial coefficients are never zero, so their logarithms are all valid.
-            for (value, &coefficient) in result.iter_mut().zip(divisor) {
-                *value ^= EXP[usize::from(LOG[usize::from(coefficient)]) + factor_log];
+            for (value, &coefficient_log) in result.iter_mut().zip(divisor) {
+                *value ^= EXP[usize::from(coefficient_log) + factor_log];
             }
         }
     }

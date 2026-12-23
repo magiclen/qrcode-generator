@@ -1,4 +1,5 @@
 use alloc::{collections::VecDeque, vec, vec::Vec};
+use core::ops::Range;
 
 #[cfg(feature = "qr")]
 use super::QrVersion;
@@ -191,27 +192,31 @@ fn cheapest_start(
 
 // Per-character tables of one text, shared by the plans for every profile and by their reconstruction.
 pub(crate) struct TextTables<'a> {
-    text:         &'a str,
-    fnc1:         bool,
-    // Whether any character has no Table 6 byte or fits Kanji mode, so that an ECI header could shorten the plan.
-    eci_may_help: bool,
-    offsets:      Vec<usize>,
+    text:            &'a str,
+    fnc1:            bool,
+    // Byte offsets of every character boundary, ending with the text length.
+    offsets:         Vec<usize>,
+    // The first character at or after each position that has no Table 6 byte or fits Kanji mode, or the length when none follows.
+    eci_useful_from: Vec<usize>,
+    // The first Kanji mode character at or after each position, or the length when none follows.
+    #[cfg(feature = "kanji")]
+    kanji_from:      Vec<usize>,
     // Whether a character has a Table 6 byte for the default and ECI 000003 interpretations.
-    latin1_ok:    Vec<bool>,
+    latin1_ok:       Vec<bool>,
     // Whether a character has a byte that cannot be read as a Shift JIS lead byte next to Kanji mode data.
     #[cfg(feature = "kanji")]
-    legacy_ok:    Vec<bool>,
-    digit:        Vec<bool>,
-    alnum_ok:     Vec<bool>,
+    legacy_ok:       Vec<bool>,
+    digit:           Vec<bool>,
+    alnum_ok:        Vec<bool>,
     // Prefix sums of encoded alphanumeric characters; FNC1 doubles a literal percent.
-    alnum_prefix: Vec<usize>,
+    alnum_prefix:    Vec<usize>,
     #[cfg(feature = "kanji")]
-    kanji_ok:     Vec<bool>,
+    kanji_ok:        Vec<bool>,
     #[cfg(feature = "kanji")]
-    sjis_ok:      Vec<bool>,
+    sjis_ok:         Vec<bool>,
     // Prefix sums of Shift JIS byte lengths; positions after an unencodable character keep the previous sum.
     #[cfg(feature = "kanji")]
-    sjis_prefix:  Vec<usize>,
+    sjis_prefix:     Vec<usize>,
 }
 
 impl<'a> TextTables<'a> {
@@ -277,15 +282,21 @@ impl<'a> TextTables<'a> {
             }
         }
 
-        let eci_may_help = latin1_ok.contains(&false);
         #[cfg(feature = "kanji")]
-        let eci_may_help = eci_may_help || kanji_ok.contains(&true);
+        let kanji_from = next_positions(length, |position| kanji_ok[position]);
+        #[cfg(feature = "kanji")]
+        let eci_useful_from =
+            next_positions(length, |position| !latin1_ok[position] || kanji_ok[position]);
+        #[cfg(not(feature = "kanji"))]
+        let eci_useful_from = next_positions(length, |position| !latin1_ok[position]);
 
         Self {
             text,
             fnc1,
-            eci_may_help,
             offsets,
+            eci_useful_from,
+            #[cfg(feature = "kanji")]
+            kanji_from,
             latin1_ok,
             #[cfg(feature = "kanji")]
             legacy_ok,
@@ -300,6 +311,43 @@ impl<'a> TextTables<'a> {
             sjis_prefix,
         }
     }
+
+    // Returns the number of characters.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    // Returns the text of a character range.
+    #[inline]
+    pub(crate) fn slice(&self, range: Range<usize>) -> &'a str {
+        &self.text[self.offsets[range.start]..self.offsets[range.end]]
+    }
+
+    // Reports whether an ECI header could shorten the plan of a character range.
+    // Without such a character, the default interpretation holds the whole range and an ECI header only adds bits.
+    #[inline]
+    pub(crate) fn eci_may_help(&self, range: &Range<usize>) -> bool {
+        self.eci_useful_from[range.start] < range.end
+    }
+
+    // Reports whether every character has a Table 6 byte, which a plan without ECI headers or Kanji mode needs.
+    #[cfg(feature = "qr")]
+    #[inline]
+    pub(crate) fn fits_latin1(&self) -> bool {
+        !self.latin1_ok.contains(&false)
+    }
+}
+
+// Returns the first position at or after each position that satisfies the predicate, or `length` when none follows.
+fn next_positions<F: Fn(usize) -> bool>(length: usize, predicate: F) -> Vec<usize> {
+    let mut result = vec![length; length + 1];
+
+    for position in (0..length).rev() {
+        result[position] = if predicate(position) { position } else { result[position + 1] };
+    }
+
+    result
 }
 
 // Reports Kanji mode eligibility and the ECI 20 byte segment length of a character with one Shift JIS conversion.
@@ -317,18 +365,20 @@ fn sjis_classification(character: char) -> (bool, Option<usize>) {
     }
 }
 
+// Returns the shortest plan of the whole text, or a capacity error when there is no plan within `max_bits`; `usize::MAX` sets no limit.
 pub(crate) fn text(
     tables: &TextTables<'_>,
     profile: Profile,
     start: Start,
+    max_bits: usize,
 ) -> Result<Vec<Segment>, EncodeError> {
-    let best = text_steps(tables, profile, start);
-    let length = tables.offsets.len() - 1;
+    let length = tables.len();
+    let best = text_steps(tables, 0..length, profile, start, max_bits);
     let mut final_choice: Option<(Interpretation, TextStep)> = None;
 
     // The iteration order makes ties prefer the default interpretation, then the lowest ECI usage.
     for interpretation in Interpretation::ALL {
-        if let Some(step) = best[length][interpretation.index()]
+        if let Some(step) = best.get(length).and_then(|steps| steps[interpretation.index()])
             && final_choice.is_none_or(|(_, current)| {
                 (step.bits, step.switches, step.segments)
                     < (current.bits, current.switches, current.segments)
@@ -370,7 +420,7 @@ pub(crate) fn text(
             ));
         }
 
-        let slice = &tables.text[tables.offsets[start]..tables.offsets[end]];
+        let slice = tables.slice(start..end);
 
         result.push(match step.mode {
             Mode::Numeric => Segment::numeric(slice)?,
@@ -408,31 +458,40 @@ pub(crate) fn text(
     Ok(result)
 }
 
-// Returns the fewest bits of every text prefix, indexed by its character count, or `None` for a prefix without a plan.
-// Dropping the last character of a plan never adds bits, so the costs never decrease along the text.
+// Returns the fewest bits of every prefix of a character range, indexed by its character count.
+// Dropping the last character of a plan never adds bits, so the costs never decrease along the text, and they end before the first prefix that has no plan or exceeds `max_bits`.
 #[cfg_attr(not(feature = "qr"), allow(dead_code))]
 pub(crate) fn text_costs(
-    text: &str,
+    tables: &TextTables<'_>,
+    range: Range<usize>,
     profile: Profile,
-    fnc1: bool,
     start: Start,
-) -> Vec<Option<usize>> {
-    let best = text_steps(&TextTables::new(text, fnc1), profile, start);
-
-    best.iter().map(|steps| steps.iter().flatten().map(|step| step.bits).min()).collect()
+    max_bits: usize,
+) -> Vec<usize> {
+    text_steps(tables, range, profile, start, max_bits)
+        .iter()
+        .map(|steps| {
+            steps
+                .iter()
+                .flatten()
+                .map(|step| step.bits)
+                .min()
+                .expect("every kept position has a plan")
+        })
+        .collect()
 }
 
-// Runs the text dynamic program, keeping the shortest path to every position for every interpretation.
+// Runs the text dynamic program over a character range, keeping the shortest path to every position for every interpretation.
+// The result is indexed from the start of the range, and ends before the first position that has no plan or needs more than `max_bits`.
 fn text_steps(
     tables: &TextTables<'_>,
+    range: Range<usize>,
     profile: Profile,
     start: Start,
+    max_bits: usize,
 ) -> Vec<[Option<TextStep>; Interpretation::COUNT]> {
-    let length = tables.offsets.len() - 1;
-
-    // Without such a character, the default interpretation holds the whole text and an ECI header only adds bits.
     let start = match start {
-        Start::Free | Start::Default if !tables.eci_may_help => Start::DefaultEciFree,
+        Start::Free | Start::Default if !tables.eci_may_help(&range) => Start::DefaultEciFree,
         _ => start,
     };
 
@@ -445,25 +504,14 @@ fn text_steps(
     };
 
     // Each position keeps the shortest path for every interpretation that can be in force there.
-    let mut best = vec![[None; Interpretation::COUNT]; length + 1];
-
-    // Whether a Kanji mode character appears at or after each position.
-    #[cfg(feature = "kanji")]
-    let kanji_ahead = {
-        let mut result = vec![false; length + 1];
-
-        for position in (0..length).rev() {
-            result[position] = tables.kanji_ok[position] || result[position + 1];
-        }
-
-        result
-    };
+    let mut best = Vec::with_capacity(range.len() + 1);
+    let mut initial_steps = [None; Interpretation::COUNT];
 
     let initial = |interpretation| TextStep {
         bits: 0,
         switches: 0,
         segments: 0,
-        previous_position: 0,
+        previous_position: range.start,
         previous_interpretation: interpretation,
         mode: Mode::Byte,
         interpretation,
@@ -472,26 +520,27 @@ fn text_steps(
 
     match start {
         Start::Free => {
-            best[0][Interpretation::Default.index()] = Some(initial(Interpretation::Default));
+            initial_steps[Interpretation::Default.index()] = Some(initial(Interpretation::Default));
 
             // Legacy only differs from the default interpretation through Kanji mode.
             #[cfg(feature = "kanji")]
-            if kanji_ahead[0] {
-                best[0][Interpretation::Legacy.index()] = Some(initial(Interpretation::Legacy));
+            if tables.kanji_from[range.start] < range.end {
+                initial_steps[Interpretation::Legacy.index()] =
+                    Some(initial(Interpretation::Legacy));
             }
         },
         Start::Default | Start::DefaultEciFree => {
-            best[0][Interpretation::Default.index()] = Some(initial(Interpretation::Default));
+            initial_steps[Interpretation::Default.index()] = Some(initial(Interpretation::Default));
         },
         #[cfg(feature = "kanji")]
         Start::Legacy => {
-            best[0][Interpretation::Legacy.index()] = Some(initial(Interpretation::Legacy));
+            initial_steps[Interpretation::Legacy.index()] = Some(initial(Interpretation::Legacy));
         },
         // A following Structured Append symbol must declare the interpretation that starts its data.
         Start::Explicit => {
             for interpretation in Interpretation::ALL {
                 if interpretation.eci().is_some() {
-                    best[0][interpretation.index()] = Some(TextStep {
+                    initial_steps[interpretation.index()] = Some(TextStep {
                         bits: profile.eci_bits(),
                         switches: 1,
                         segments: 1,
@@ -501,6 +550,8 @@ fn text_steps(
             }
         },
     }
+
+    best.push(initial_steps);
 
     let allow_eci = start != Start::DefaultEciFree;
 
@@ -528,8 +579,14 @@ fn text_steps(
     #[cfg(feature = "kanji")]
     let mut kanji_queues: [VecDeque<QueueEntry>; 2] = [VecDeque::new(), VecDeque::new()];
 
-    for position in 0..=length {
-        if position >= 1 {
+    for position in range.start..=range.end {
+        if position > range.start {
+            best.push([None; Interpretation::COUNT]);
+        }
+
+        let steps = best.last_mut().expect("the first position is stored");
+
+        if position > range.start {
             for &target in interpretations {
                 // A byte segment is measured in the bytes of its interpretation.
                 let coordinate = match target {
@@ -545,7 +602,7 @@ fn text_steps(
                     let switched = entry.active != target;
 
                     update_text(
-                        &mut best[position][target.index()],
+                        &mut steps[target.index()],
                         entry,
                         Mode::Byte,
                         target,
@@ -562,7 +619,7 @@ fn text_steps(
                 for queue in &mut numeric_queues[state.index()] {
                     if let Some(entry) = cheapest_start(queue, numeric_window, position) {
                         update_text(
-                            &mut best[position][state.index()],
+                            &mut steps[state.index()],
                             entry,
                             Mode::Numeric,
                             state,
@@ -577,7 +634,7 @@ fn text_steps(
                 for queue in &mut alnum_queues[state.index()] {
                     if let Some(entry) = cheapest_start(queue, alnum_window, encoded) {
                         update_text(
-                            &mut best[position][state.index()],
+                            &mut steps[state.index()],
                             entry,
                             Mode::Alphanumeric,
                             state,
@@ -597,7 +654,7 @@ fn text_steps(
                     let switched = entry.active != target;
 
                     update_text(
-                        &mut best[position][target.index()],
+                        &mut steps[target.index()],
                         entry,
                         Mode::Kanji,
                         target,
@@ -608,9 +665,17 @@ fn text_steps(
                     );
                 }
             }
+
+            // Only the interpretations in use can hold a plan.
+            if !interpretations.iter().any(|interpretation| {
+                steps[interpretation.index()].is_some_and(|step| step.bits <= max_bits)
+            }) {
+                best.pop();
+                break;
+            }
         }
 
-        if position == length {
+        if position == range.end {
             break;
         }
 
@@ -627,10 +692,10 @@ fn text_steps(
             }
         }
 
-        let default_bits = best[position][Interpretation::Default.index()].map(|step| step.bits);
+        let default_bits = steps[Interpretation::Default.index()].map(|step| step.bits);
 
         for &state in interpretations {
-            let Some(step) = best[position][state.index()] else {
+            let Some(step) = steps[state.index()] else {
                 continue;
             };
 
@@ -644,7 +709,7 @@ fn text_steps(
             // Kanji mode is the only edge Legacy has over the default interpretation, so without Kanji ahead a default prefix replays it.
             #[cfg(feature = "kanji")]
             if state.is_legacy()
-                && !kanji_ahead[position]
+                && tables.kanji_from[position] >= range.end
                 && default_bits.is_some_and(|bits| step.bits >= bits)
             {
                 continue;
@@ -858,42 +923,45 @@ fn push_byte_entry(queue: &mut VecDeque<ByteQueueEntry>, entry: ByteQueueEntry) 
     queue.push_back(entry);
 }
 
+// Drops the starts whose segment would exceed the character count limit at `coordinate`, and returns the cheapest start left.
+#[inline]
+fn cheapest_byte_start(
+    queue: &mut VecDeque<ByteQueueEntry>,
+    maximum: usize,
+    coordinate: usize,
+) -> Option<ByteQueueEntry> {
+    while queue.front().is_some_and(|entry| entry.coordinate + maximum < coordinate) {
+        queue.pop_front();
+    }
+
+    queue.front().copied()
+}
+
+// Returns the shortest plan of the data, or a capacity error when it needs more than `max_bits`; `usize::MAX` sets no limit.
 pub(crate) fn bytes(
     data: &[u8],
     profile: Profile,
     fnc1: bool,
+    max_bits: usize,
 ) -> Result<Vec<Segment>, EncodeError> {
-    reconstruct_bytes(data, byte_steps(data, profile, fnc1), fnc1)
+    reconstruct_bytes(data, byte_steps(data, profile, fnc1, max_bits), fnc1)
 }
 
-// Returns the fewest bits of every byte prefix, indexed by its length; the costs never decrease along the data.
+// Returns the fewest bits of every byte prefix, indexed by its length; the costs never decrease along the data, and they end before the first prefix that exceeds `max_bits`.
 #[cfg_attr(not(feature = "qr"), allow(dead_code))]
-pub(crate) fn byte_costs(data: &[u8], profile: Profile, fnc1: bool) -> Vec<Option<usize>> {
-    byte_steps(data, profile, fnc1).iter().map(|step| step.map(|step| step.bits)).collect()
+pub(crate) fn byte_costs(data: &[u8], profile: Profile, fnc1: bool, max_bits: usize) -> Vec<usize> {
+    byte_steps(data, profile, fnc1, max_bits).iter().map(|step| step.bits).collect()
 }
 
-// Runs the byte dynamic program, keeping the shortest path to every offset.
-fn byte_steps(data: &[u8], profile: Profile, fnc1: bool) -> Vec<Option<ByteStep>> {
+// Runs the byte dynamic program, keeping the shortest path to every offset, and ends before the first offset that needs more than `max_bits`.
+fn byte_steps(data: &[u8], profile: Profile, fnc1: bool, max_bits: usize) -> Vec<ByteStep> {
     // Each offset stores the shortest complete segmentation of the preceding bytes.
-    let mut best = vec![None; data.len() + 1];
-
-    best[0] = Some(ByteStep {
+    let mut best = Vec::with_capacity(data.len() + 1);
+    let mut step = ByteStep {
         bits: 0, segments: 0, previous: 0, mode: Mode::Byte
-    });
-
-    // Prefix sums of encoded alphanumeric characters; FNC1 doubles a literal percent.
-    let mut alnum_prefix = Vec::with_capacity(data.len() + 1);
-
-    alnum_prefix.push(0usize);
-
-    for &byte in data {
-        let eligible = alphanumeric_value(byte).is_some() || (fnc1 && byte == 0x1D);
-        let encoded = usize::from(eligible) * (1 + usize::from(fnc1 && byte == b'%'))
-            + usize::from(!eligible);
-
-        alnum_prefix
-            .push(alnum_prefix.last().copied().expect("the prefix starts at zero") + encoded);
-    }
+    };
+    // The number of encoded alphanumeric characters before the current offset; FNC1 doubles a literal percent.
+    let mut encoded = 0;
 
     let numeric_overhead = profile.overhead_bits(Mode::Numeric);
     let alnum_overhead = profile.overhead_bits(Mode::Alphanumeric);
@@ -911,13 +979,11 @@ fn byte_steps(data: &[u8], profile: Profile, fnc1: bool) -> Vec<Option<ByteStep>
 
     for position in 0..=data.len() {
         if position >= 1 {
-            while byte_queue.front().is_some_and(|entry| entry.start + byte_window < position) {
-                byte_queue.pop_front();
-            }
+            let mut slot = None;
 
-            if let Some(entry) = byte_queue.front().copied() {
+            if let Some(entry) = cheapest_byte_start(&mut byte_queue, byte_window, position) {
                 update_byte(
-                    &mut best[position],
+                    &mut slot,
                     entry.step,
                     entry.start,
                     Mode::Byte,
@@ -926,13 +992,9 @@ fn byte_steps(data: &[u8], profile: Profile, fnc1: bool) -> Vec<Option<ByteStep>
             }
 
             for queue in &mut numeric_queues {
-                while queue.front().is_some_and(|entry| entry.start + numeric_window < position) {
-                    queue.pop_front();
-                }
-
-                if let Some(entry) = queue.front().copied() {
+                if let Some(entry) = cheapest_byte_start(queue, numeric_window, position) {
                     update_byte(
-                        &mut best[position],
+                        &mut slot,
                         entry.step,
                         entry.start,
                         Mode::Numeric,
@@ -941,16 +1003,10 @@ fn byte_steps(data: &[u8], profile: Profile, fnc1: bool) -> Vec<Option<ByteStep>
                 }
             }
 
-            let encoded = alnum_prefix[position];
-
             for queue in &mut alnum_queues {
-                while queue.front().is_some_and(|entry| entry.coordinate + alnum_window < encoded) {
-                    queue.pop_front();
-                }
-
-                if let Some(entry) = queue.front().copied() {
+                if let Some(entry) = cheapest_byte_start(queue, alnum_window, encoded) {
                     update_byte(
-                        &mut best[position],
+                        &mut slot,
                         entry.step,
                         entry.start,
                         Mode::Alphanumeric,
@@ -958,7 +1014,15 @@ fn byte_steps(data: &[u8], profile: Profile, fnc1: bool) -> Vec<Option<ByteStep>
                     );
                 }
             }
+
+            step = slot.expect("a byte segment reaches every offset");
+
+            if step.bits > max_bits {
+                break;
+            }
         }
+
+        best.push(step);
 
         if position == data.len() {
             break;
@@ -976,38 +1040,34 @@ fn byte_steps(data: &[u8], profile: Profile, fnc1: bool) -> Vec<Option<ByteStep>
         }
 
         // A start only enters a queue when its mode can extend through the byte at this position.
-        if let Some(step) = best[position] {
-            let bits = step.bits as isize;
+        let bits = step.bits as isize;
 
-            push_byte_entry(&mut byte_queue, ByteQueueEntry {
-                cost: bits - 8 * position as isize,
+        push_byte_entry(&mut byte_queue, ByteQueueEntry {
+            cost: bits - 8 * position as isize,
+            segments: step.segments,
+            start: position,
+            coordinate: position,
+            step,
+        });
+
+        if digit {
+            push_byte_entry(&mut numeric_queues[position % 3], ByteQueueEntry {
+                cost: 3 * bits - 10 * position as isize,
                 segments: step.segments,
                 start: position,
                 coordinate: position,
                 step,
             });
+        }
 
-            if digit {
-                push_byte_entry(&mut numeric_queues[position % 3], ByteQueueEntry {
-                    cost: 3 * bits - 10 * position as isize,
-                    segments: step.segments,
-                    start: position,
-                    coordinate: position,
-                    step,
-                });
-            }
-
-            if alnum {
-                let coordinate = alnum_prefix[position];
-
-                push_byte_entry(&mut alnum_queues[coordinate & 1], ByteQueueEntry {
-                    cost: 2 * bits - 11 * coordinate as isize,
-                    segments: step.segments,
-                    start: position,
-                    coordinate,
-                    step,
-                });
-            }
+        if alnum {
+            push_byte_entry(&mut alnum_queues[encoded & 1], ByteQueueEntry {
+                cost: 2 * bits - 11 * encoded as isize,
+                segments: step.segments,
+                start: position,
+                coordinate: encoded,
+                step,
+            });
         }
 
         // A byte that a mode cannot represent ends every segment run of that mode.
@@ -1022,6 +1082,8 @@ fn byte_steps(data: &[u8], profile: Profile, fnc1: bool) -> Vec<Option<ByteStep>
                 queue.clear();
             }
         }
+
+        encoded += 1 + usize::from(fnc1 && byte == b'%');
     }
 
     best
@@ -1029,14 +1091,15 @@ fn byte_steps(data: &[u8], profile: Profile, fnc1: bool) -> Vec<Option<ByteStep>
 
 fn reconstruct_bytes(
     data: &[u8],
-    best: Vec<Option<ByteStep>>,
+    best: Vec<ByteStep>,
     fnc1: bool,
 ) -> Result<Vec<Segment>, EncodeError> {
     let mut position = data.len();
     let mut ranges = Vec::new();
 
     while position != 0 {
-        let step = best[position]
+        let step = best
+            .get(position)
             .ok_or(EncodeError::DataTooLong {
                 required_bits: None, capacity_bits: 0
             })?;

@@ -124,7 +124,7 @@ impl BitBuffer {
 
     #[cfg(feature = "micro-qr")]
     #[inline]
-    pub(crate) fn into_padded_bytes(self) -> Vec<u8> {
-        self.bytes
+    pub(crate) fn padded_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }

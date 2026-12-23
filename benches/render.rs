@@ -26,7 +26,7 @@ fn render_svg(bencher: &mut Bencher) {
     bencher.iter(|| Renderer::new(black_box(&symbol), 512).to_svg_string(None::<&str>).unwrap());
 }
 
-// PNG rendering compresses the grayscale buffer.
+// PNG rendering packs the pixels into 1-bit rows and compresses them.
 fn render_png(bencher: &mut Bencher) {
     let symbol = sample_symbol();
 

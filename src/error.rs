@@ -162,12 +162,13 @@ impl fmt::Display for RenderError {
 }
 
 impl Error for RenderError {
+    // `Display` already shows the wrapped error, so the chain continues with the source of that error.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             #[cfg(feature = "std")]
-            Self::Io(error) => Some(error),
+            Self::Io(error) => error.source(),
             #[cfg(feature = "image")]
-            Self::Image(error) => Some(error),
+            Self::Image(error) => error.source(),
             _ => None,
         }
     }

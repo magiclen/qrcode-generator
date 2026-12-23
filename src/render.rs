@@ -1,10 +1,7 @@
 use alloc::{string::String, vec::Vec};
 use core::fmt;
 #[cfg(feature = "std")]
-use std::{
-    io::{self, Write as IoWrite},
-    path::Path,
-};
+use std::{io::Write as IoWrite, path::Path};
 
 #[cfg(feature = "std")]
 use atomic_write_file::AtomicWriteFile;
@@ -124,20 +121,15 @@ impl<'a> Renderer<'a> {
     #[cfg(feature = "std")]
     pub fn write_svg<W: IoWrite>(
         self,
-        writer: W,
+        mut writer: W,
         description: Option<impl AsRef<str>>,
     ) -> Result<(), RenderError> {
-        let description = description.as_ref().map(AsRef::as_ref);
-        let layout = self.layout()?;
-        let mut writer = IoFmtWriter {
-            inner: writer, error: None
-        };
+        let svg = self.to_svg_string(description)?;
 
-        if self.write_svg_content(&mut writer, description, layout).is_err() {
-            return Err(writer.error.expect("the I/O adapter stores formatting errors").into());
-        }
+        // A single write keeps an unbuffered writer, such as a file, from making a system call for every path command.
+        writer.write_all(svg.as_bytes())?;
+        writer.flush()?;
 
-        writer.inner.flush()?;
         Ok(())
     }
 
@@ -171,8 +163,9 @@ impl<'a> Renderer<'a> {
 
         writeln!(
             writer,
-            "<svg width=\"{}\" height=\"{}\" shape-rendering=\"crispEdges\" version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\">",
-            self.width, self.height
+            "<svg width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" shape-rendering=\"crispEdges\" version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\">",
+            width = self.width,
+            height = self.height
         )?;
 
         if let Some(description) = description {
@@ -239,8 +232,7 @@ impl<'a> Renderer<'a> {
     ) -> Result<(), RenderError> {
         let mut file = AtomicWriteFile::open(path)?;
 
-        // Buffering coalesces the many small SVG path writes into a few large writes to the file.
-        self.write_svg(io::BufWriter::new(&mut file), description)?;
+        self.write_svg(&mut file, description)?;
 
         file.commit()?;
 
@@ -477,22 +469,6 @@ fn write_xml_text<W: fmt::Write>(writer: &mut W, text: &str) -> fmt::Result {
     writer.write_str(&text[start..])
 }
 
-#[cfg(feature = "std")]
-struct IoFmtWriter<W> {
-    inner: W,
-    error: Option<io::Error>,
-}
-
-#[cfg(feature = "std")]
-impl<W: IoWrite> fmt::Write for IoFmtWriter<W> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.inner.write_all(text.as_bytes()).map_err(|error| {
-            self.error = Some(error);
-            fmt::Error
-        })
-    }
-}
-
 // Keeps write errors as I/O errors, and wraps every other PNG error in the public image error type.
 #[cfg(feature = "image")]
 fn png_error(error: png::EncodingError) -> RenderError {
@@ -516,7 +492,7 @@ async fn save_atomic_blocking(path: std::path::PathBuf, bytes: Vec<u8>) -> Resul
 
     match write {
         Ok(result) => result.map_err(RenderError::from),
-        Err(join_error) => Err(RenderError::Io(io::Error::other(join_error))),
+        Err(join_error) => Err(RenderError::Io(std::io::Error::other(join_error))),
     }
 }
 
